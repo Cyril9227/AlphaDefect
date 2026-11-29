@@ -52,9 +52,9 @@ from pathlib import Path
 
 import numpy as np
 
-# LOCAL (game-v0.111.1/tools): the tools live one level deeper than upstream; REPO is the repository root (top-level python/),
-# TOOLS is game-v0.111.1/tools (sim_pimc.py). The engine DLL and dotnet come from STS2_DLL / STS2_DOTNET (see LOCAL_CHANGES.md).
-REPO = Path(__file__).resolve().parents[3]
+# LOCAL: REPO is the repository root (top-level python/),
+# TOOLS is tools/ (sim_pimc.py). The engine DLL and dotnet come from STS2_DLL / STS2_DOTNET (see LOCAL_CHANGES.md).
+REPO = Path(__file__).resolve().parents[2]
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
 sys.path.insert(0, str(REPO / "python"))

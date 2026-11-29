@@ -35,7 +35,7 @@ MAX_FRAME = 512 << 20      # 单帧上限（一局整局约几 MB），防止对
 def load_token(path: str) -> bytes:
     tok = bytes.fromhex(Path(path).read_text().strip())
     if len(tok) != 32:
-        raise ValueError("口令应为 32 字节（64 个十六进制字符）")
+        raise ValueError("Token must be 32 bytes (64 hexadecimal characters)")
     return tok
 
 
@@ -58,7 +58,7 @@ def encode(obj) -> bytes:
             return x.item()
         if x is None or isinstance(x, (bool, int, float, str)):
             return x
-        raise TypeError(f"轨迹里有不支持的类型 {type(x)}")
+        raise TypeError(f"Unsupported trajectory type: {type(x)}")
 
     head = json.dumps(enc(obj), ensure_ascii=False, separators=(",", ":")).encode()
     payload = zlib.compress(b"".join(a.tobytes() for a in arrays), 1)
@@ -73,7 +73,7 @@ def decode(head: bytes, payload: bytes):
     tree = json.loads(head[8 + ns:])
     raw = zlib.decompress(payload, bufsize=max(1, sum(sizes)))
     if len(raw) != sum(sizes):
-        raise ValueError("负载长度与数组大小对不上")
+        raise ValueError("Payload length does not match array sizes")
     offs = np.concatenate([[0], np.cumsum(sizes)]).astype(np.int64)
 
     def dec(x):
@@ -81,14 +81,14 @@ def decode(head: bytes, payload: bytes):
             if "__a" in x:
                 dt = np.dtype(x["dt"])
                 if dt.name not in _ALLOWED_DTYPES:
-                    raise ValueError(f"不允许的数组类型 {dt}")
+                    raise ValueError(f"Unsupported array type: {dt}")
                 i = int(x["__a"])
                 return np.frombuffer(raw, dtype=dt, count=int(np.prod(x["sh"], dtype=np.int64)), offset=int(offs[i])).reshape(x["sh"]).copy()
             if "__r" in x:
                 return Ragged(**{k: dec(v) for k, v in x["__r"].items() if k in _RAGGED_FIELDS})
             if "__d" in x:
                 return {dec(k): dec(v) for k, v in x["__d"]}
-            raise ValueError("未知的对象标记")
+            raise ValueError("Unknown object marker")
         if isinstance(x, list):
             return [dec(v) for v in x]
         return x
@@ -101,17 +101,17 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
     while got < n:
         k = sock.recv_into(view[got:], n - got)
         if k == 0:
-            raise ConnectionError("对端关闭了连接")
+            raise ConnectionError("Remote peer closed the connection")
         got += k
     return bytes(buf)
 
 
 def recv_frame(sock: socket.socket):
     if _recv_exact(sock, 4) != MAGIC:
-        raise ValueError("帧头不对")
+        raise ValueError("Invalid frame header")
     hl, pl = struct.unpack("<QQ", _recv_exact(sock, 16))
     if hl > MAX_FRAME or pl > MAX_FRAME:
-        raise ValueError("帧过大")
+        raise ValueError("Frame is too large")
     return decode(_recv_exact(sock, hl), _recv_exact(sock, pl)), 20 + hl + pl
 
 
@@ -153,7 +153,7 @@ class BridgeServer:
             c.settimeout(30)
             tok = _recv_exact(c, 32)
             if not hmac.compare_digest(tok, self.token):
-                print(f"桥：{addr[0]} 口令不对，断开", flush=True)
+                print(f"Bridge: disconnecting {addr[0]} due to an invalid token", flush=True)
                 return
             role = _recv_exact(c, 1)
             c.settimeout(None)
@@ -161,19 +161,19 @@ class BridgeServer:
             with self.lock:
                 self.conns += 1
             counted = True
-            print(f"桥：{addr[0]} 已连上（{'轨迹' if role == b'T' else '权重'}）", flush=True)
+            print(f"Bridge: {addr[0]} connected ({'trajectories' if role == b'T' else 'weights'})", flush=True)
             if role == b"T":
                 while True:
                     try:
                         item, nb = recv_frame(c)
                         if not isinstance(item, (list, tuple)) or len(item) != 3 or item[0] != "traj" or not isinstance(item[2], dict):
-                            raise ValueError("帧内容不是轨迹")
+                            raise ValueError("Frame does not contain a trajectory")
                     except (ConnectionError, OSError):
                         raise
                     except Exception as e:      # 坏帧：记下来、断开（对端会重连），不影响学习
                         with self.lock:
                             self.n_bad += 1
-                        print(f"桥：{addr[0]} 坏帧，断开：{e}", flush=True)
+                        print(f"Bridge: disconnecting {addr[0]} due to an invalid frame: {e}", flush=True)
                         return
                     with self.lock:
                         self.n_traj += 1; self.n_steps += int(item[2].get("len", 0)); self.n_bytes += nb; self.last_seen = time.time()
@@ -186,7 +186,7 @@ class BridgeServer:
                     data = self.weights_path.read_bytes()
                     c.sendall(struct.pack("<qQ", self.version, len(data)) + data)
         except (ConnectionError, OSError) as e:
-            print(f"桥：{addr[0]} 断开：{e}", flush=True)
+            print(f"Bridge: {addr[0]} disconnected: {e}", flush=True)
         finally:
             if counted:
                 with self.lock:
@@ -216,7 +216,7 @@ def weights_loop(host: str, port: int, token: bytes, path: Path, stop: threading
                 s.sendall(struct.pack("<q", have))
                 v, n = struct.unpack("<qQ", _recv_exact(s, 16))
                 if n > MAX_FRAME:
-                    raise ValueError("权重过大")
+                    raise ValueError("Weights are too large")
                 data = _recv_exact(s, n)
                 tmp = path.with_suffix(".tmp")
                 tmp.write_bytes(data)

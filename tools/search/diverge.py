@@ -12,11 +12,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
-os.environ.setdefault("STS2_DLL", str(HERE / "engine-bin/Sts2Headless.dll"))
+os.environ.setdefault("STS2_DLL", str(ROOT / "engine/Sts2Headless/bin/Release/net9.0/Sts2Headless.dll"))
 os.environ.setdefault("STS2_DOTNET", str(ROOT / ".local/dotnet/dotnet.exe"))
 os.environ.setdefault("STS2_GAME_DIR", str(ROOT / ".local/game-v0.111.1"))
 os.environ.setdefault("STS2_USER_DIR", str(ROOT / ".local/game-user"))
-sys.path.insert(0, str(ROOT / "game-v0.111.1/tools/future"))
+sys.path.insert(0, str(ROOT / "tools/future"))
 sys.path.insert(0, str(ROOT / "ironclad"))
 import numpy as np  # noqa: E402
 import torch  # noqa: E402

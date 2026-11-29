@@ -6,7 +6,7 @@ Reports engine errors, stuck runs, and how often the format-28-only columns are 
 candidate features 12 (energy gained this step) and 13 (cards entering the hand), Gains26.cs; record
 features 20-21 (hand card glows gold / red), V27.
 
-  .venv/Scripts/python.exe -X utf8 game-v0.111.1/checks/format28.py --runs 6 --out game-v0.111.1/checks/out/f28.json
+  .venv/Scripts/python.exe -X utf8 tools/checks/format28.py --runs 6 --out tools/checks/out/f28.json
 """
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ sys.path.insert(0, str(REPO / "python"))
 from sts2env import env as E  # noqa: E402
 from sts2env.protocol import ActionKind, DecisionKind, TokenKind, Zone, parse  # noqa: E402
 
-NEW_DLL = REPO / "game-v0.111.1/engine/Sts2Headless/bin/Release/net9.0/Sts2Headless.dll"
+NEW_DLL = REPO / "engine/Sts2Headless/bin/Release/net9.0/Sts2Headless.dll"
 os.environ["STS2_GAME_DIR"] = str(REPO / ".local/game-v0.111.1")
 os.environ["STS2_USER_DIR"] = str(REPO / ".local/game-user")
 E.DOTNET = Path(os.environ.get("STS2_DOTNET", REPO / ".local/dotnet/dotnet.exe"))

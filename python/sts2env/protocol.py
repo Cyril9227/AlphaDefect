@@ -221,7 +221,7 @@ def _pad_features(values: np.ndarray, width: int) -> np.ndarray:
 def parse(buf: bytes) -> Obs:
     ver = int(np.frombuffer(buf, dtype=np.int32, count=1)[0])
     if ver not in COMPAT_VERSIONS:
-        raise ValueError(f"观测格式版本不符：引擎 {ver}，Python {FORMAT_VERSION}")
+        raise ValueError(f"Observation format mismatch: engine {ver}, Python {FORMAT_VERSION}")
     nh = HEADER_INTS if ver >= 19 else HEADER_INTS_V18 if ver == 18 else HEADER_INTS_V17 if ver == 17 else HEADER_INTS_V16 if ver == 16 else HEADER_INTS_V15 if ver == 15 else HEADER_INTS_V14 if ver == 14 else HEADER_INTS_V13
     a = np.zeros(HEADER_INTS, np.int32); a[:nh] = np.frombuffer(buf, dtype=np.int32, count=nh)
     n, m = int(a[2]), int(a[3])

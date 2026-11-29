@@ -43,7 +43,7 @@ class CurriculumConfig:
     def for_character(character: str, ascension: int = 10) -> "CurriculumConfig":
         """按角色取卡池、遗物池、药水池（目录里的池名为 角色_CARD_POOL 等）；故障机器人与默认值相同。"""
         if character not in STARTING_DECK:
-            raise ValueError(f"没有 {character} 的初始牌组（curriculum.STARTING_DECK）")
+            raise ValueError(f"No starting deck for {character} in curriculum.STARTING_DECK")
         return CurriculumConfig(character, ascension, f"{character}_CARD_POOL", ("SHARED_RELIC_POOL", f"{character}_RELIC_POOL"),
                                 ("SHARED_POTION_POOL", f"{character}_POTION_POOL"))
 

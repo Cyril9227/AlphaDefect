@@ -36,7 +36,7 @@ try {
     $env:STS2_USER_DIR = Join-Path $project '.local\game-user'
     $env:DOTNET_ROOT = Join-Path $project '.local\dotnet'
     $env:PYTHONIOENCODING = 'utf-8'
-    Push-Location (Join-Path $project 'game-v0.111.0')
+    Push-Location $project
     try {
         foreach ($item in @(@('Original', $baseline, $oldDir), @('Candidate', $candidate, $newDir))) {
             Write-Host "Evaluating $($item[0]) on $Runs seeds..."

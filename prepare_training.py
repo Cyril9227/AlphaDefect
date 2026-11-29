@@ -108,9 +108,9 @@ def main() -> None:
         json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     print(f"Prepared a run targeting {args.decisions:,} additional decisions in {output}")
-    print("Start training from game-v0.111.0 with:")
+    print("Start training from the project folder with:")
     config_path = output / "starter-config.json"
-    print(f'  ..\\.venv\\Scripts\\python.exe -X utf8 -I python\\train_defect.py --config "{config_path}"')
+    print(f'  .\\.venv\\Scripts\\python.exe -X utf8 -I python\\train_defect.py --config "{config_path}"')
 
 
 if __name__ == "__main__":

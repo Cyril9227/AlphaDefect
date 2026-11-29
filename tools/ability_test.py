@@ -148,15 +148,18 @@ def main() -> None:
             m = m.to(a.device)
             nets.append(m); members.append(int(b2["version"]))
         net = EnsembleNet(nets, a.ens_method).eval()
-        print(f"多快照集成（{a.ens_method}）：{len(members)} 个，{members[:3]}…{members[-3:]}", flush=True)
+        print(f"Checkpoint ensemble ({a.ens_method}): {len(members)} models, {members[:3]}...{members[-3:]}", flush=True)
     if a.perturb > 0:
         g = torch.Generator().manual_seed(a.perturb_seed)
         with torch.no_grad():
             for prm in net.parameters():
                 if prm.numel() > 1:
                     prm.add_(torch.randn(prm.shape, generator=g).to(prm.device) * prm.float().std() * a.perturb)
-        print(f"权重扰动 {a.perturb}（种子 {a.perturb_seed}）", flush=True)
+        print(f"Weight perturbation {a.perturb} (seed {a.perturb_seed})", flush=True)
     req_extra = json.loads(a.req_extra) if a.req_extra else {}
+    # Feed the checkpoint the observation format it was trained on (the engine's per-character default may be newer).
+    if blob.get("obs_format") is not None:
+        req_extra.setdefault("obs_format", int(blob["obs_format"]))
     lo, hi = map(int, a.asc.split("-"))
     k, n = map(int, a.shard.split("/"))
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
@@ -170,7 +173,7 @@ def main() -> None:
              else [f"{a.seed_prefix}{j:04d}" for j in range(a.runs)])
     todo = [(asc, sd) for asc in range(lo, hi + 1) for sd in names]
     todo = [x for i, x in enumerate(todo) if i % n == k and x not in done]
-    print(f"版本 {version}，本分片 {len(todo)} 局待打", flush=True)
+    print(f"Checkpoint version {version}: {len(todo)} games remaining in this shard", flush=True)
     fh = open(res_path, "a", encoding="utf-8")
     stop = threading.Event()
     caps = {"run": 6000}
@@ -201,8 +204,8 @@ def main() -> None:
             policy["bias"] = {"cards": {"CARD." + c for c in arch["cards"]}, "delta": a.bias_delta}
         res = play(net, a.device, next_task, a.envs, stop, None, caps, str(rd / "loops.txt"), version, replay_all=True, on_result=write, policy=policy,
                    time_cap=a.time_cap)
-        print(f"{time.strftime('%H:%M:%S')} 进阶 {asc}：{len(res)} 局，通关 {sum(r['win'] for r in res)}，用时 {time.time() - t0:.0f} 秒"
-              + (f"，偏离：命中 {policy['_bias_n'][0]} 次、改了选择 {policy['_bias_n'][1]} 次" if policy.get("_bias_n") else ""), flush=True)
+        print(f"{time.strftime('%H:%M:%S')} Ascension {asc}: {len(res)} games, {sum(r['win'] for r in res)} wins, {time.time() - t0:.0f} seconds"
+              + (f", bias: {policy['_bias_n'][0]} opportunities and {policy['_bias_n'][1]} changed choices" if policy.get("_bias_n") else ""), flush=True)
 
 
 if __name__ == "__main__":

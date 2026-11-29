@@ -18,9 +18,9 @@ where the combat ended. Output: one JSON line per audited decision (`--out` .jso
 files into per-column mismatch rates and the top mismatching cards / potions / enemies.
 
 Examples (repo root, .venv python):
-  .venv/Scripts/python.exe -X utf8 game-v0.111.1/checks/audit_previews.py --engine new --fmt 28 --policy net --seeds 0-149 --workers 6 --out game-v0.111.1/checks/out/audit_f28_net.jsonl
-  .venv/Scripts/python.exe -X utf8 game-v0.111.1/checks/audit_previews.py --engine old --fmt 22 --policy net --seeds 0-149 --workers 6 --out game-v0.111.1/checks/out/audit_f22_net.jsonl
-  .venv/Scripts/python.exe -X utf8 game-v0.111.1/checks/audit_previews.py --analyze game-v0.111.1/checks/out/audit_f28_net.jsonl
+  .venv/Scripts/python.exe -X utf8 tools/checks/audit_previews.py --engine new --fmt 28 --policy net --seeds 0-149 --workers 6 --out tools/checks/out/audit_f28_net.jsonl
+  .venv/Scripts/python.exe -X utf8 tools/checks/audit_previews.py --engine old --fmt 22 --policy net --seeds 0-149 --workers 6 --out tools/checks/out/audit_f22_net.jsonl
+  .venv/Scripts/python.exe -X utf8 tools/checks/audit_previews.py --analyze tools/checks/out/audit_f28_net.jsonl
 """
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ sys.path.insert(0, str(REPO / "python"))
 from sts2env import env as E  # noqa: E402
 from sts2env.protocol import ActionKind, DecisionKind, TokenKind, Zone, parse  # noqa: E402
 
-DLL = {"new": REPO / "game-v0.111.1/engine/Sts2Headless/bin/Release/net9.0/Sts2Headless.dll",
+DLL = {"new": REPO / "engine/Sts2Headless/bin/Release/net9.0/Sts2Headless.dll",
        "old": REPO / "game-v0.111.0/engine/Sts2Headless/bin/Release/net9.0/Sts2Headless.dll"}
 LABELS = os.environ.get("AUDIT_LABELS", "1") == "1"
 WEIGHTS = REPO / "weights/files_v6/ironclad_ema_v24782.pt"

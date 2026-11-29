@@ -9,7 +9,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $project = $PSScriptRoot
-$code = Join-Path $project 'game-v0.111.0'
+$code = $project
 $python = Join-Path $project '.venv\Scripts\python.exe'
 if (-not $Checkpoint) {
     $Checkpoint = Join-Path $project 'weights\files_v1\student_e_v165018.pt'

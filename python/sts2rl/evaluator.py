@@ -77,6 +77,8 @@ def _cpu_cap(cores: float) -> str:
 def _idle_priority(nice: int | None = None) -> None:
     """本进程（及之后启动的引擎子进程）只在 CPU 空闲时运行；给了 nice 时改为普通调度、降这么多优先级
     （评测放在协同采集机上时用，那台 CPU 一直被采集占满，空闲调度会排不上，决策记录 198）。"""
+    if not hasattr(os, "nice"):
+        return
     if nice is not None:
         os.nice(nice)
         return
@@ -146,7 +148,7 @@ def _loop(cfg, weights_path: str, run_dir: Path, stop_event) -> None:
     _idle_priority(cfg.eval_nice)
     why = _cpu_cap(cfg.eval_cpu_cores)
     if why:
-        print(f"评测：无法设置 CPU 上限（{why}），只靠空闲调度", flush=True)
+        print(f"Evaluation: could not set CPU limit ({why}); using idle scheduling", flush=True)
     torch.set_num_threads(1)
     alive = _Alive(stop_event, os.getppid())
     net = PolicyValueNet(cfg.model).eval()
@@ -248,7 +250,7 @@ def _eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, co
                                             "potions": c.get("potions"), "upgrades": c.get("upgrades"), "win": int(not lost)},
                                            ensure_ascii=False, separators=(",", ":")) + "\n")
         except Exception as e:
-            print(f"标定记录写入失败：{e}", flush=True)
+            print(f"Could not write calibration record: {e}", flush=True)
         runs = [r for r in results if r["kind"] == "run"]
         combats = [r for r in results if r["kind"] == "combat"]
         try:        # 主动跳过遗物的现场，每次一行（2026-10-28 起，决策记录 159）
@@ -257,7 +259,7 @@ def _eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, co
                     for d in r.get("relic_skips") or []:
                         f.write(json.dumps({"v": version, **d}, ensure_ascii=False, separators=(",", ":")) + "\n")
         except Exception as e:
-            print(f"跳过遗物记录写入失败：{e}", flush=True)
+            print(f"Could not write skipped-relic record: {e}", flush=True)
         prog.update(len(runs), len(combats), force=True)
         floors = [r["floor"] for r in runs]
         by_seed = {r["tag"]: r for r in runs if isinstance(r.get("tag"), int)}
@@ -301,12 +303,12 @@ def _eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, co
         try:
             _archive_high(run_dir, snapshot, rec, prev, cfg.eval_high_margin, cfg.eval_high_keep)
         except Exception as e:
-            print(f"偏高评测的权重留档失败：{e}", flush=True)
+            print(f"Could not archive high-scoring evaluation weights: {e}", flush=True)
         if cfg.eval_keep_runs > 0 and cfg.eval_seeds:
             try:
                 _keep_runs(run_dir / "eval_runs", snapshot, version, eval_seeds, runs, cfg.eval_keep_runs)
             except Exception as e:
-                print(f"逐局结果留存失败：{e}", flush=True)
+                print(f"Could not save game results: {e}", flush=True)
 
 
 def _keep_runs(d: Path, snapshot: str, version: int, seeds: list, runs: list[dict], keep: int) -> None:
@@ -376,7 +378,7 @@ def _archive_high(run_dir: Path, snapshot: str, rec: dict, prev: list[float], ma
         except OSError:
             pass
     (d / "index.json").write_text(json.dumps({"high": idx[-keep:]}, ensure_ascii=False, indent=1), encoding="utf-8")
-    print(f"评测偏高：第 {rec['version']} 版 {rec['win_rate']:.1%}（之前 {len(prev)} 轮平均 {base:.1%}），权重留档到 high/", flush=True)
+    print(f"High evaluation: version {rec['version']} won {rec['win_rate']:.1%} (previous {len(prev)} rounds averaged {base:.1%}); weights archived to high/", flush=True)
 
 
 def _archive_best(run_dir: Path, snapshot: str, rec: dict, keep: int) -> None:
@@ -532,7 +534,7 @@ def save_replay(rec_dir: str, version, seed, result: dict, steps: list[str]) -> 
                 f.write(s + "\n")
         os.replace(tmp, os.path.join(rec_dir, f"{name}.jsonl.gz"))
     except Exception as e:      # 回放存不下不影响评测
-        print(f"回放保存失败：{e}", flush=True)
+        print(f"Could not save replay: {e}", flush=True)
 
 
 
@@ -696,12 +698,12 @@ def play(net, device, next_task, envs: int, stop_event, on_done=None, caps: dict
             if stuck and loop_log:      # 现场记录（2026-10-27 起）：与 loop_log 同目录的 stuck.jsonl
                 try:
                     with open(os.path.join(os.path.dirname(loop_log), "stuck.jsonl"), "a", encoding="utf-8") as f:
-                        f.write(json.dumps({"time": round(time.time(), 1), "version": version, "kind": kind_of[i], "reason": why or "引擎判卡住",
+                        f.write(json.dumps({"time": round(time.time(), 1), "version": version, "kind": kind_of[i], "reason": why or "engine reported a stuck game",
                                             "act": int(o.act), "floor": int(o.floor), "steps": steps.get(i, 0), "recent": list(recent.get(i, [])),
                                             "req": {"op": "reset", **req_full.get(i, {})}, "actions": sent.get(i, [])},
                                            ensure_ascii=False, separators=(",", ":")) + "\n")
                 except Exception as e:
-                    print(f"卡住记录写入失败：{e}", flush=True)
+                    print(f"Could not write stuck-game record: {e}", flush=True)
             hp0, mhp = start_hp.pop(i)
             last.pop(i, None)
             out.append({"kind": kind_of[i], "win": bool(o.victory) and not stuck, "floor": int(o.floor), "act": int(o.act),
@@ -726,7 +728,7 @@ def play(net, device, next_task, envs: int, stop_event, on_done=None, caps: dict
                 start_hp.setdefault(i, (0, 1))
                 p = last.pop(i, None)
                 finish(i, SimpleNamespace(victory=False, floor=p.floor if p else 0, act=p.act if p else 0, hp=p.hp if p else 0), True,
-                       killed.pop(i, None) or "引擎报错：" + str(o)[:300])
+                       killed.pop(i, None) or "engine error: " + str(o)[:300])
                 return
             last[i] = o
             if mode_of.get(i) == MODE_COMBAT and len(o.header) > 23 and int(o.header[23]) >= 1:
@@ -770,16 +772,16 @@ def play(net, device, next_task, envs: int, stop_event, on_done=None, caps: dict
                 if loop_log:
                     seen = Counter(recent[i])
                     with open(loop_log, "a", encoding="utf-8") as f:
-                        f.write(f"{time.strftime('%F %T')} {kind_of[i]} 超过 {caps[kind_of[i]]} 步，第 {o.floor} 层；开局 {req_of[i]}；"
-                                f"最近决策 {dict(seen)}\n")
-                finish(i, o, True, f"超过 {caps[kind_of[i]]} 步")
+                        f.write(f"{time.strftime('%F %T')} {kind_of[i]} exceeded {caps[kind_of[i]]} decisions on floor {o.floor}; start {req_of[i]}; "
+                                f"recent decisions {dict(seen)}\n")
+                finish(i, o, True, f"exceeded {caps[kind_of[i]]} decisions")
                 return
             if time_cap and time.time() - t0[i] > time_cap:
                 if loop_log:
                     with open(loop_log, "a", encoding="utf-8") as f:
-                        f.write(f"{time.strftime('%F %T')} {kind_of[i]} 超过 {time_cap:.0f} 秒（{steps[i]} 步），第 {o.floor} 层；开局 {req_of[i]}；"
-                                f"最近决策 {dict(Counter(recent[i]))}\n")
-                finish(i, o, True, f"超过 {time_cap:.0f} 秒（{steps[i]} 步）")
+                        f.write(f"{time.strftime('%F %T')} {kind_of[i]} exceeded {time_cap:.0f} seconds ({steps[i]} decisions) on floor {o.floor}; start {req_of[i]}; "
+                                f"recent decisions {dict(Counter(recent[i]))}\n")
+                finish(i, o, True, f"exceeded {time_cap:.0f} seconds ({steps[i]} decisions)")
                 return
             obs[i] = o
 
@@ -792,11 +794,11 @@ def play(net, device, next_task, envs: int, stop_event, on_done=None, caps: dict
                 next_check = time.time() + 5.0
                 for i in list(env.pending):
                     if i not in killed and i in t0 and time.time() - t0[i] > time_cap + 60:
-                        killed[i] = f"超过 {time_cap:.0f} 秒（{steps.get(i, 0)} 步），引擎无响应，结束进程"
+                        killed[i] = f"exceeded {time_cap:.0f} seconds ({steps.get(i, 0)} decisions); stopped unresponsive engine"
                         try:
                             env.envs[i]._proc.p.kill()
                         except Exception as e:
-                            print(f"结束超时引擎失败：{e}", flush=True)
+                            print(f"Could not stop timed-out engine: {e}", flush=True)
             # 凑批：在途的引擎稍等 2 毫秒，减少推理次数
             deadline = time.time() + 0.002
             while obs and env.pending and time.time() < deadline:

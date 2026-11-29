@@ -9,7 +9,7 @@ The files in this folder come from `git show HEAD:<path>` and keep the upstream 
 | `tools/future/tree_search.py` | `tools/future/tree_search.py` |
 | `tools/future/run_search.py` | `tools/future/run_search.py` |
 
-Unmodified copies are in `game-v0.111.1/search/upstream/` for diffing (`diff -u search/upstream/run_search.py tools/future/run_search.py`).
+Unmodified copies are in `tools/search/upstream/` for diffing (`diff -u search/upstream/run_search.py tools/future/run_search.py`).
 Every local edit carries a `LOCAL` comment.
 
 The search algorithm, its constants and its random seeding are unchanged: root sequential halving over the top 4 candidates (`--k 4`),
@@ -32,8 +32,8 @@ gate `--tau 0.9`, value-head leaves with privileged tokens zeroed (`strip_priv=T
    `run_search` path: the engine pipes are read with blocking reads, there is no `fork`, `os.nice`, or `~/.local/share` use.
 6. `run_search.py`: new `--roots` option (see format below). Off by default; the run is unchanged with it on (it only writes).
 7. `run_search.py`: every line of `runs_s<k>.jsonl` gets `dll_sha256`, the SHA-256 of the DLL used.
-8. Shell wrappers (`run_eval.sh`, `tree_eval.sh`) are replaced by `game-v0.111.1/search/launch.py`, which sets
-   `STS2_GAME_DIR` (from the plan file), `STS2_USER_DIR`, `STS2_DOTNET`, `STS2_DLL` (default: `search/engine-bin/Sts2Headless.dll`,
+8. Shell wrappers (`run_eval.sh`, `tree_eval.sh`) are replaced by `tools/search/launch.py`, which sets
+   `STS2_GAME_DIR` (from the plan file), `STS2_USER_DIR`, `STS2_DOTNET`, `STS2_DLL` (default: `engine/Sts2Headless/bin/Release/net9.0/Sts2Headless.dll`,
    a copy of the port's build output) and starts N shard processes, writing their PIDs to `<out>/pids.json`.
 
 Run-time arguments used for the Ironclad network (not code changes): `--character IRONCLAD --req-extra '{"obs_format": 28}'`.

@@ -520,7 +520,7 @@ def parse(argv: list[str] | None = None):
                     help="每个搜过的根写一行到 labels_s<分片>.jsonl：根帧原始字节与改进后的分布（训练中用搜索的试点，sts2rl/search_kl.py 读）")
     ap.add_argument("--roots", action="store_true",
                     help="LOCAL: every search writes one line to roots_s<shard>.jsonl (root frame, keys, priors, per-candidate Q and visits, "
-                         "greedy and chosen index); format in game-v0.111.1/tools/LOCAL_CHANGES.md")
+                         "greedy and chosen index); format in tools/LOCAL_CHANGES.md")
     a = ap.parse_args(argv)
     a.run_labels = a.labels
     a.reseed_rewards = not a.no_reseed_rewards

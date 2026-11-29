@@ -602,7 +602,14 @@ class PolicyValueNet(nn.Module):
                                               self.orc_sub(b["orc_sub"].clamp(0, ORC_SUBS - 1))], -1)))
             pooled = h.new_zeros(B, h.shape[1]).index_add_(0, b["orc_step"], h * b["orc_w"][:, None].to(h.dtype))
             priv = priv + self.orc_out(pooled).to(priv.dtype)
-        x = torch.cat([g, priv], -1)
+        # Boss practice can optimize the full-run policy while keeping its
+        # combat-reward critic in combat mode. Mode embeddings are added after
+        # the encoder; this substitution does not change the policy logits.
+        value_mode = b.get("value_mode")
+        vg = (g if value_mode is None else g +
+              self.mode_emb(value_mode.clamp(0, self.cfg.n_modes - 1)) -
+              self.mode_emb(b["mode"].clamp(0, self.cfg.n_modes - 1)))
+        x = torch.cat([vg, priv], -1)
         value = _split(self.value_mlp, self.value_mlp_m, x, b["macro"])
         extra = {}
         if self.cfg.value_hl:
@@ -987,7 +994,7 @@ def load_state(net: nn.Module, state: dict, content_names=None) -> None:
             state.update({new + k[len(src):]: v for k, v in list(state.items()) if k.startswith(src)})
     missing, unexpected = net.load_state_dict(state, strict=False)
     if unexpected or any(not k.startswith(tuple(_NEW_HEADS)) for k in missing):
-        raise RuntimeError(f"权重与网络不符：缺 {missing}，多 {unexpected}")
+        raise RuntimeError(f"Checkpoint weights do not match the model: missing {missing}, unexpected {unexpected}")
 
 
 def use_tf32() -> None:

@@ -42,5 +42,5 @@ class RoomLog:
             if time.time() - self.last_flush > 30:
                 self.f.flush(); self.last_flush = time.time()
         except Exception as e:      # 记不下来不影响采集
-            print(f"采集进程 {self.rank} 房间结果记录写入失败：{e}", flush=True)
+            print(f"Actor {self.rank}: could not write room result: {e}", flush=True)
             self.rate = 0.0

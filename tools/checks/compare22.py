@@ -10,7 +10,7 @@ same action sequence. Raw reply bytes are compared step by step.
   in-combat flag, combats won, token/candidate count of a decision) stops the run and is reported.
 
 Usage (from the repo root, with .venv python):
-  .venv/Scripts/python.exe -X utf8 game-v0.111.1/checks/compare22.py --seeds 0-9 --out game-v0.111.1/checks/out/cmp_a.json
+  .venv/Scripts/python.exe -X utf8 tools/checks/compare22.py --seeds 0-9 --out tools/checks/out/cmp_a.json
   STS2_OBS_NO_FIX113=1 is passed to the NEW engine only with --new-nofix113.
 """
 from __future__ import annotations
@@ -33,7 +33,7 @@ from sts2env import env as E  # noqa: E402
 from sts2env.protocol import parse  # noqa: E402
 
 OLD_DLL = REPO / "game-v0.111.0/engine/Sts2Headless/bin/Release/net9.0/Sts2Headless.dll"
-NEW_DLL = REPO / "game-v0.111.1/engine/Sts2Headless/bin/Release/net9.0/Sts2Headless.dll"
+NEW_DLL = REPO / "engine/Sts2Headless/bin/Release/net9.0/Sts2Headless.dll"
 GAME_DIR = REPO / ".local/game-v0.111.1"
 
 # Same environment as ironclad/experiment.py run_games

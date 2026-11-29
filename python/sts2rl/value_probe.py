@@ -189,7 +189,7 @@ class Writer:
                 fn, args = job; fn(*args)
             except Exception as e:
                 self.errors += 1; self.last_error = f'{type(e).__name__}: {str(e)[:300]}'
-                print(f'价值诊断 {self.name} 写入失败：{self.last_error}', flush=True)
+                print(f'Value diagnostics {self.name}: write failed: {self.last_error}', flush=True)
             finally:
                 self.q.task_done()
 
@@ -384,7 +384,7 @@ class LearnerProbe:
         self.cfg=cfg; self.ctx=context(cfg); self.writer=Writer(Path(cfg.run_dir)/'value_probe', 'learner', cfg.value_probe_max_gb)
         self.calls=0; self.errors=0
 
-    def observe(self, net, data, trajs, targets, fresh, macro, version, *, actions, behavior_logp, advantages, policy_weights):
+    def observe(self, net, data, trajs, targets, fresh, macro, version, *, actions, behavior_logp, advantages, policy_weights, value_modes=None):
         self.calls+=1
         if self.calls!=1 and self.calls % self.cfg.value_probe_every: return None
         started=time.perf_counter()
@@ -393,23 +393,23 @@ class LearnerProbe:
             # 打包 jagged CUDA 注意力通常要求半精度；诊断明确使用常规 FP32 路径。
             # 仅此同步调用期间切换，finally 恢复，不影响随后的编译训练前向。
             net.fast=False
-            result=self._observe(net,data,trajs,targets,fresh,macro,version,actions,behavior_logp,advantages,policy_weights)
+            result=self._observe(net,data,trajs,targets,fresh,macro,version,actions,behavior_logp,advantages,policy_weights,value_modes)
             result['seconds']=time.perf_counter()-started; self.writer.submit(self.writer.append,result)
             return {'seconds':result['seconds'],'sample_n':result['sample_n'],'errors':self.errors,**self.writer.status()}
         except Exception as e:
             self.errors+=1
             error={'type':'error','version':version,'error':f'{type(e).__name__}: {str(e)[:300]}'}
-            self.writer.submit(self.writer.append,error); print('价值诊断失败（训练继续）：'+error['error'],flush=True)
+            self.writer.submit(self.writer.append,error); print('Value diagnostics failed; training will continue: '+error['error'],flush=True)
             return {'errors':self.errors,'last_error':error['error'],'seconds':time.perf_counter()-started}
         finally:
             net.fast=original_fast
 
-    def _observe(self,net,data,trajs,targets,fresh,macro,version,actions,behavior_logp,advantages,policy_weights):
+    def _observe(self,net,data,trajs,targets,fresh,macro,version,actions,behavior_logp,advantages,policy_weights,value_modes=None):
         import torch
         n=len(data); old=np.concatenate([t['values'] for t in trajs]); kind=data.header[:,1]
         # 幕来自 GLOBAL 特征 0。
         glob=np.flatnonzero(data.tok_ints[:,0]==1)
-        if len(glob)!=n: raise ValueError('每个观测必须恰好有一个 GLOBAL 记录')
+        if len(glob)!=n: raise ValueError('Each observation must have exactly one GLOBAL record')
         act=np.rint(data.tok_feats[glob,0]).astype(np.int64)+1
         multi=np.diff(data.cand_off)>1; mode=data.modes(); lag=version-np.concatenate([t['vers'] for t in trajs])
         horizon=np.zeros(n,np.int32); terminal=np.zeros(n,np.int8); sources=np.empty(n,dtype='<U6'); roots=[]; splits=[]; pos=0
@@ -435,11 +435,16 @@ class LearnerProbe:
         devices=[device.index if device.index is not None else torch.cuda.current_device()] if device.type=='cuda' else []
         with torch.random.fork_rng(devices=devices):
             b=collate_ragged(r).to(device)
+            if value_modes is not None:
+                b['value_mode']=torch.as_tensor(value_modes[idx],dtype=torch.long,device=device)
             with torch.no_grad():
                 logits,v=net(b); current=v.float().cpu().numpy(); probs=logits.float().softmax(-1)
                 # 去特权：特权特征清零，整局预生成内容（类型 17，整条记录都是特权，决策记录 259）整条去掉
                 public=dataclasses.replace(r,tok_priv=np.zeros_like(r.tok_priv)).drop_kind(int(TokenKind.FUTURE_CONTENT)).drop_kind(int(TokenKind.ORACLE))
-                pub_logits,pv=net(collate_ragged(public).to(device)); pub=pv.float().cpu().numpy()
+                pub_batch=collate_ragged(public).to(device)
+                if value_modes is not None:
+                    pub_batch['value_mode']=b['value_mode']
+                pub_logits,pv=net(pub_batch); pub=pv.float().cpu().numpy()
                 mask=torch.isfinite(logits)&torch.isfinite(pub_logits)
                 policy_priv_delta=float((logits.float()[mask]-pub_logits.float()[mask]).abs().max()) if mask.any() else 0.
                 selected_prob=probs.gather(1,torch.as_tensor(actions[idx],device=device)[:,None]).squeeze(1).cpu().numpy()
@@ -462,6 +467,8 @@ class LearnerProbe:
                 'policy_logp':np.concatenate([t['logp'] for t in trajs])[idx],
                 'policy_weights':policy_weights[idx],'current_action_probability':selected_prob,'lag':lag[idx],
                 'macro':macro[idx],'act':act[idx],'kind':kind[idx],'multi':multi[idx],'macro_to_boundary':horizon[idx]}
+        if value_modes is not None:
+            arrays['value_mode']=np.asarray(value_modes)[idx]
         def archive():
             if self.writer.archive_allowed(): save_npz(self.writer.root/'batches'/f'{self.writer.session}_v{version}.npz',meta,arrays,r)
         self.writer.submit(archive)

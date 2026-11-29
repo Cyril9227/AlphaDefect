@@ -11,7 +11,7 @@ decision, then
   5. restore slot 0 again (no reseed): must still equal F0 (the snapshot is not consumed); drop the slot.
 Repeats the whole check at a second combat decision later in the same run (snapshot taken across rooms).
 
-  .venv/Scripts/python.exe -X utf8 game-v0.111.1/checks/clone.py --seeds 6 --out game-v0.111.1/checks/out/clone.json
+  .venv/Scripts/python.exe -X utf8 tools/checks/clone.py --seeds 6 --out tools/checks/out/clone.json
 """
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ sys.path.insert(0, str(REPO / "python"))
 from sts2env import env as E  # noqa: E402
 from sts2env.protocol import DecisionKind, Zone, parse  # noqa: E402
 
-NEW_DLL = REPO / "game-v0.111.1/engine/Sts2Headless/bin/Release/net9.0/Sts2Headless.dll"
+NEW_DLL = REPO / "engine/Sts2Headless/bin/Release/net9.0/Sts2Headless.dll"
 os.environ["STS2_GAME_DIR"] = str(REPO / ".local/game-v0.111.1")
 os.environ["STS2_USER_DIR"] = str(REPO / ".local/game-user")
 E.DOTNET = Path(os.environ.get("STS2_DOTNET", REPO / ".local/dotnet/dotnet.exe"))

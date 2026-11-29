@@ -37,11 +37,11 @@ class SimClient:
                  tables: str | Path | None = None):
         self.dll = sim_dll(dll)
         if not self.dll.exists():
-            raise FileNotFoundError(f"找不到 Sts2SimServe：{self.dll}（参数 --sim-dll 或环境变量 STS2SIM_DLL）")
+            raise FileNotFoundError(f"Sts2SimServe not found: {self.dll} (set --sim-dll or STS2SIM_DLL)")
         vocab = vocab or os.environ.get("STS2SIM_VOCAB")
         tables = tables or os.environ.get("STS2SIM_TABLES")     # 给了就用移植版观测编码器（要 -p:WithObs=true 编译的服务），否则临时编码器
         if tables and not vocab:
-            raise ValueError("用移植版观测编码器时词表与 sim_tables.json 都要给")
+            raise ValueError("The transplanted observation encoder requires both a vocabulary and sim_tables.json")
         self._proc = _Process.__new__(_Process)     # 只借它的读写；命令行多一个词表参数，自己拉起
         env = dict(os.environ, DOTNET_ROOT=str(DOTNET.parent), DOTNET_CLI_TELEMETRY_OPTOUT="1", DOTNET_TieredPGO="1")
         self._proc.p = subprocess.Popen([str(DOTNET), str(self.dll), "serve"] + ([str(vocab)] if vocab else []) + ([str(tables)] if tables else []),
@@ -69,13 +69,13 @@ class SimClient:
             except EngineError as e:
                 out.append(e)
                 if self._proc.p.poll() is not None:     # 进程没了：后面的回复不会来了
-                    out.extend([EngineError("sts2-sim 进程已退出")] * self.inflight)
+                    out.extend([EngineError("sts2-sim process exited")] * self.inflight)
                     self.inflight = 0
         return out
 
     def call_raw(self, req: dict) -> bytes:
         if self.inflight:
-            raise RuntimeError("还有未读的流水请求，先 drain()")
+            raise RuntimeError("Pending pipelined replies must be drained first with drain()")
         self.send(req)
         return self.recv_raw()
 
@@ -95,7 +95,7 @@ class SimClient:
         """给移植版编码器换根帧（真实引擎在当前决策上的帧）。"""
         r = self.call_raw({"op": "root", "frame": base64.b64encode(frame).decode()})
         if r.strip() != b"ok":
-            raise EngineError(f"root 的回复不是 ok：{r[:80]!r}")
+            raise EngineError(f"Unexpected root response: {r[:80]!r}")
 
     def step(self, action: int) -> Obs:
         return self._frame({"op": "step", "action": int(action)})
@@ -103,7 +103,7 @@ class SimClient:
     def save(self, slot: int) -> None:
         r = self.call_raw({"op": "save", "slot": int(slot)})
         if r.strip() != b"ok":
-            raise EngineError(f"save 槽位 {slot} 的回复不是 ok：{r[:80]!r}")
+            raise EngineError(f"Unexpected save response for slot {slot}: {r[:80]!r}")
 
     def load(self, slot: int) -> Obs:
         return self._frame({"op": "load", "slot": int(slot)})

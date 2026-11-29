@@ -20,7 +20,7 @@ from collections import defaultdict
 from pathlib import Path
 
 DEFAULT = Path.home() / ".local/share/sls2/boss3_exam.json"
-HP_BINS = ((0.0, 0.4, "血量 <40%"), (0.4, 0.7, "血量 40–70%"), (0.7, 9.0, "血量 ≥70%"))
+HP_BINS = ((0.0, 0.4, "HP <40%"), (0.4, 0.7, "HP 40-70%"), (0.7, 9.0, "HP >=70%"))
 
 
 def hp_bin(f: float) -> str:
@@ -29,7 +29,7 @@ def hp_bin(f: float) -> str:
 
 def cell(it: dict) -> tuple[str, str, str]:
     nxt = it["next_encounter"].removeprefix("ENCOUNTER.")     # 头部给的是词表键（带前缀），规格里照训练的连打练习原样用
-    return f'{it["encounter"]} → {nxt}', hp_bin(it["hp_frac"]), "药水 0–1" if (it["potions"] or 0) <= 1 else "药水 ≥2"
+    return f'{it["encounter"]} -> {nxt}', hp_bin(it["hp_frac"]), "Potions 0-1" if (it["potions"] or 0) <= 1 else "Potions >=2"
 
 
 def build(a) -> None:
@@ -46,7 +46,7 @@ def build(a) -> None:
                                 "hp_frac": (b.get("hp") or 0) / max(1, b.get("max_hp") or 1), "potions": b.get("potions"), "upgrades": b.get("upgrades"),
                                 "deck": b.get("deck"), "snap": b["snap"]})
     if not src:
-        sys.exit(f"{a.dir} 里没有第三幕 Boss 的快照（要用记 boss3 的新版 ability_test 打的复测）")
+        sys.exit(f"No Act 3 boss snapshots in {a.dir}; evaluate full runs with ability_test first")
     groups: dict[tuple, list] = defaultdict(list)
     for it in src:
         groups[cell(it)].append(it)
@@ -60,7 +60,7 @@ def build(a) -> None:
                       "next_encounter": it["next_encounter"], "player_snapshot": it.pop("snap")}
     out = Path(a.out).expanduser()
     out.write_text(json.dumps({"built_from": str(a.dir), "per": a.per, "cells": len(groups), "items": items}, ensure_ascii=False), encoding="utf-8")
-    print(f"{len(src)} 个局面、{len(groups)} 层，抽 {len(items)} 题 → {out}")
+    print(f"Selected {len(items)} boss positions from {len(src)} snapshots across {len(groups)} groups: {out}")
 
 
 def run(a) -> None:
@@ -74,7 +74,7 @@ def run(a) -> None:
     blob = torch.load(a.ckpt, map_location="cpu", weights_only=False)
     net = PolicyValueNet(ModelConfig(**blob["config"]["model"])).eval().to(a.device)
     load_state(net, blob["state"])
-    if a.perturb > 0:      # 诊断 D4：进场快照里带着战斗随机数状态，换种子不起作用，改用权重扰动换出手
+    if a.perturb > 0:      # Test the effect of small weight perturbations on the policy.
         g = torch.Generator().manual_seed(a.perturb_seed)
         with torch.no_grad():
             for prm in net.parameters():
@@ -95,12 +95,12 @@ def run(a) -> None:
     res = play(net, a.device, next_task, a.envs, threading.Event(), None, {"exam": 3000}, None, int(blob["version"]), policy=pol or None)
     if pol.get("_cmp"):
         n, same, kl = pol["_cmp"]
-        print(f"模式对照：{n} 步，两种模式贪心动作相同 {same / max(n, 1):.1%}，平均 KL {kl / max(n, 1):.4f}")
+        print(f"Mode comparison: {n} decisions, same greedy action {same / max(n, 1):.1%}, mean KL {kl / max(n, 1):.4f}")
     with open(a.out, "w", encoding="utf-8") as f:
         for r in sorted(res, key=lambda r: r["tag"]):
             f.write(json.dumps({"id": r["tag"], "version": int(blob["version"]), "win": int(r["win"]), "stage2": int(bool(r.get("stage2"))),
                                 "stuck": int(r["stuck"])}, ensure_ascii=False) + "\n")
-    print(f"第 {blob['version']} 版：{sum(r['win'] for r in res)}/{len(res)} 题两场都赢，{sum(bool(r.get('stage2')) for r in res)} 题打到第二场")
+    print(f"Version {blob['version']}: won both bosses on {sum(r['win'] for r in res)}/{len(res)} positions; reached the second boss on {sum(bool(r.get('stage2')) for r in res)}")
 
 
 def load(p: str) -> dict[int, dict]:
@@ -124,14 +124,14 @@ def compare(a) -> None:
     x = sum(A[i]["win"] and not B[i]["win"] for i in ids); y = sum(B[i]["win"] and not A[i]["win"] for i in ids)
     out = {"a": va, "b": vb, "n": len(ids), "win_a": sum(A[i]["win"] for i in ids), "win_b": sum(B[i]["win"] for i in ids),
            "only_a": x, "only_b": y, "p": round(sign_p(x, y), 4), "by": {}}
-    print(f"第 {va} 版 {out['win_a']}/{len(ids)}，第 {vb} 版 {out['win_b']}/{len(ids)}；只有前者赢 {x} 题、只有后者赢 {y} 题，p = {out['p']:.3f}")
+    print(f"Version {va}: {out['win_a']}/{len(ids)}; version {vb}: {out['win_b']}/{len(ids)}; only first won {x}, only second won {y}, paired p = {out['p']:.3f}")
     if exam:
-        for dim, f in (("顺序", lambda e: cell(e)[0]), ("血量", lambda e: cell(e)[1]), ("药水", lambda e: cell(e)[2])):
+        for dim, f in (("boss order", lambda e: cell(e)[0]), ("HP", lambda e: cell(e)[1]), ("potions", lambda e: cell(e)[2])):
             g: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0])
             for i in ids:
                 c = g[f(exam[i])]; c[0] += 1; c[1] += A[i]["win"]; c[2] += B[i]["win"]
             out["by"][dim] = dict(g)
-            print(f"  {dim}：" + "；".join(f"{k} {wa}/{n} 对 {wb}/{n}" for k, (n, wa, wb) in sorted(g.items())))
+            print(f"  {dim}: " + "; ".join(f"{k} {wa}/{n} vs {wb}/{n}" for k, (n, wa, wb) in sorted(g.items())))
     if a.json:
         Path(a.json).write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
 
@@ -143,11 +143,11 @@ def main() -> None:
     b.add_argument("--out", default=str(DEFAULT))
     r = sub.add_parser("run"); r.add_argument("--ckpt", required=True); r.add_argument("--exam", default=str(DEFAULT)); r.add_argument("--out", required=True)
     r.add_argument("--envs", type=int, default=40); r.add_argument("--device", default="cuda")
-    r.add_argument("--mode-as", choices=("combat", "run"), default=None, help="网络输入的模式标记换成这个（默认按战斗练习）")
-    r.add_argument("--mode-cmp", choices=("combat", "run"), default=None, help="每步另用这个模式再算一遍，统计贪心动作相同的比例与 KL")
-    r.add_argument("--merge-equiv", action="store_true", help="贪心按等价动作合并（决策记录 205）")
-    r.add_argument("--reseed", type=int, default=None, help="平台期诊断 D4（2026-11-03）：每题的战斗种子后面加 R<N>。实测不起作用：进场快照自带战斗随机数状态")
-    r.add_argument("--perturb", type=float, default=0.0, help="诊断 D4：权重扰动系数（同 tools/ability_test.py --perturb）")
+    r.add_argument("--mode-as", choices=("combat", "run"), default=None, help="Policy input mode (default: combat practice)")
+    r.add_argument("--mode-cmp", choices=("combat", "run"), default=None, help="Compare action agreement and KL with this other input mode")
+    r.add_argument("--merge-equiv", action="store_true", help="Merge equivalent actions for greedy decisions")
+    r.add_argument("--reseed", type=int, default=None, help="Append R<N> to each position's combat seed")
+    r.add_argument("--perturb", type=float, default=0.0, help="Weight perturbation coefficient, as in ability_test.py")
     r.add_argument("--perturb-seed", type=int, default=0)
     c = sub.add_parser("compare"); c.add_argument("a"); c.add_argument("b"); c.add_argument("--exam", default=None); c.add_argument("--json", default=None)
     a = ap.parse_args()

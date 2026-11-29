@@ -1,7 +1,7 @@
-"""只读价值诊断。独立抽样、后台落盘；输出从不参与动作、GAE、loss 或优化器更新。
+"""Read-only value diagnostics. Sampled independently and written in the background; outputs never feed actions, GAE, loss or optimizer updates.
 
-schema=1: metrics 为可合并矩，episodes/batches 为 allow_pickle=False 的 NPZ。
-完整局保存原始时间轴、局外原始观测及分段边界，支持离线重算不同目标。
+schema=1: metrics are mergeable moments; episodes/batches are NPZ files loadable with allow_pickle=False.
+Full episodes keep the raw timeline, raw out-of-combat observations and segment boundaries, so different targets can be recomputed offline.
 """
 from __future__ import annotations
 
@@ -39,8 +39,8 @@ def digest(obj):
 
 def context(cfg):
     rewards = {k: getattr(cfg, k, None) for k in REWARD_KEYS}
-    # 构筑价值势能（决策记录 253）开着时，系数、爬坡与模型本身都进奖励指纹；关着时不加，旧数据的 reward_id 不变。
-    # 爬坡期间系数随版本变，指纹里只有配置，分析时另按版本把 bv_start 到 bv_start + bv_ramp 单列
+    # With the build-value potential (decision record 253) on, its coefficient, ramp and model enter the reward fingerprint; when off nothing is added, so old reward_ids are unchanged.
+    # During the ramp the coefficient varies by version but the fingerprint holds only config; analyses should separate versions bv_start to bv_start + bv_ramp
     if (getattr(cfg, 'bv_shaping', 0.0) or 0.0) > 0:
         bvm = Path(cfg.bv_model) if getattr(cfg, 'bv_model', '') else None
         rewards.update({k: getattr(cfg, k, None) for k in ('bv_shaping', 'bv_model', 'bv_start', 'bv_ramp')},
@@ -81,7 +81,7 @@ def add_moments(items):
 
 
 def grouped(v, y, *, act, kind, multi, macro, mode=None, source=None, lag=None, horizon=None, terminal=None, split=None, ancient=None):
-    """各维度独立分组，外加幕×决策类型；各组重叠，不可跨不同维度相加。"""
+    """Each dimension grouped independently, plus act x decision type; groups overlap and must not be summed across dimensions."""
     v, y = np.asarray(v), np.asarray(y); macro = np.asarray(macro, bool)
     out = {'all': moments(v, y), 'macro': moments(v[macro], y[macro]), 'combat': moments(v[~macro], y[~macro])}
     columns = {'act': act, 'kind': kind, 'multi': np.asarray(multi, int)}
@@ -104,7 +104,7 @@ def grouped(v, y, *, act, kind, multi, macro, mode=None, source=None, lag=None, 
 
 
 def calibration(v, y):
-    """固定奖励单位分箱；首尾含溢出。返回 [n, sum_v, sum_y, sum_error2]。"""
+    """Fixed reward-unit bins; first and last include overflow. Returns [n, sum_v, sum_y, sum_error2]."""
     v, y = np.asarray(v, np.float64), np.asarray(y, np.float64)
     ok = np.isfinite(v) & np.isfinite(y); v, y = v[ok], y[ok]
     edges = [-2., -1., 0., 1., 2., 3., 4., 5., 6., 7., 8., 10.]
@@ -114,7 +114,7 @@ def calibration(v, y):
 
 
 def gae_copy(v, r, lam, cut=None, boot=0., gamma=1.):
-    """诊断副本；不被训练调用。与 train.gae 用 200 条轨迹逐项核对。"""
+    """Diagnostic copy; not called by training. Checked term by term against train.gae on 200 trajectories."""
     v, r = np.asarray(v), np.asarray(r)
     delta = r + gamma * np.append(v[1:], boot) - v
     a = np.zeros(len(v), np.float32); acc = 0.
@@ -130,7 +130,7 @@ def macro_targets(values, rewards, macro, lam, cut=None, boot=0.):
     cs = np.r_[0., np.cumsum(rewards, dtype=np.float64)]
     r = cs[np.r_[idx[1:], len(rewards)]] - cs[idx]
     v = np.asarray(values)[idx].astype(np.float64)
-    # train.gae_macro 使用 float64 delta + float32 advantage，保留相同舍入路径。
+    # train.gae_macro uses float64 delta + float32 advantage; keep the same rounding path.
     delta = r + np.append(v[1:], boot) - v
     a = np.zeros(len(idx), np.float32); acc = 0.
     for j in range(len(idx)-1, -1, -1):
@@ -169,7 +169,7 @@ def load_npz(path):
 
 
 class Writer:
-    """有界队列，出错只标记诊断不可用。训练线程不等待磁盘。"""
+    """Bounded queue; errors only mark diagnostics unavailable. The training thread never waits on disk."""
     def __init__(self, directory, name, max_gb=8.):
         self.root = Path(directory); self.name = name; self.session = uuid.uuid4().hex[:12]
         self.q = queue.Queue(maxsize=4); self.closed = False; self.errors = 0; self.dropped = 0; self.written = 0
@@ -213,7 +213,7 @@ class Writer:
             for folder in ('episodes', 'batches'):
                 for p in (self.root/folder).glob('*.npz'):
                     try: n += p.stat().st_size
-                    except FileNotFoundError: pass  # 同步进程已把这个完整文件搬到本机
+                    except FileNotFoundError: pass  # the sync process already moved this complete file to the local machine
             self.space_ok = n < self.max_bytes
         return self.space_ok
 
@@ -270,7 +270,7 @@ class ActorProbe:
         act = np.array([int(o.act)+1 for o in t.obs], np.int8); kind = np.array([int(o.decision) for o in t.obs], np.int8)
         multi = np.array([o.num_actions > 1 for o in t.obs], bool)
         ancient=np.asarray(t.anc,np.int8) if len(t.anc)==n else np.zeros(n,np.int8)
-        valid = final.get('terminated',not final['stuck'])  # 卡住或无动作但未终局，是截断，不能当真实 MC 标签。
+        valid = final.get('terminated',not final['stuck'])  # stuck or no actions without a terminal state is truncation, not a real MC label.
         groups = {name: grouped(v[idx], y, act=act[idx], kind=kind[idx], multi=multi[idx], macro=np.ones(len(idx), bool),ancient=ancient[idx])
                   for name, y in [('segment', seg_target[idx]), ('full_lambda', full_lam), ('full_lambda_no_cut', full_no_cut),
                                   *([('mc_behavior', mc)] if valid else [])]}
@@ -286,7 +286,7 @@ class ActorProbe:
                 if key == name: a[step] += amount
             arrays['reward_component_'+name] = a; component_sum += a
         arrays['reward_component_residual'] = r.astype(np.float64)-component_sum
-        # 简单进度/资源基线所需公开特征；按整局分组拟合，不能随机拆帧。
+        # Public features needed for simple progress/resource baselines; fit grouped by run, never split frames randomly.
         resources=[]
         for j in idx:
             o=t.obs[j]; ti=o.tok_ints; g=o.tok_feats[np.flatnonzero(ti[:,0]==1)[0]]
@@ -317,7 +317,7 @@ class ActorProbe:
         archive = None
         if self.writer.archive_allowed() and len(idx):
             archive = f"episodes/{t.probe['episode_id']}.npz"
-            # 只保存局外原始观测；完整时间轴的动作、奖励和行为概率保留。特权字段原样另列。
+            # Save only raw out-of-combat observations; actions, rewards and behaviour probs of the full timeline are kept. Privileged fields are listed separately as-is.
             save_npz(self.writer.root/archive, meta, arrays, Ragged.from_obs([t.obs[j] for j in idx], np.ones(len(idx), np.int64)))
         record = {'type': 'episode', 'episode_id': t.probe['episode_id'], 'root_id': t.probe['root_id'], 'split': t.probe['split'],
                   'version_start': t.version, 'version_end': int(t.vers[-1]), 'policy_span': int(max(t.vers)-min(t.vers)),
@@ -336,14 +336,14 @@ class ActorProbe:
 
 
 def reward_event(t, name, amount, index=-1):
-    """在原奖励赋值处旁记，不参与或替代原赋值。"""
+    """Recorded alongside the original reward assignment; never participates in or replaces it."""
     if t.probe and t.probe['selected'] and amount:
         step = index if index >= 0 else len(t.rewards)+index
         if step >= 0: t.probe['reward_events'].append([step, name, float(amount)])
 
 
 def diagnostic_gradients(net, b, target, old_logp, adv, weights, macro, cfg, population_macro=None):
-    """只返回 autograd.grad，不写 .grad；按共享编码器和输入嵌入汇总。"""
+    """Returns autograd.grad only, never writes .grad; aggregated over the shared encoder and input embeddings."""
     import torch
     import torch.nn.functional as F
     params = [p for name,p in net.named_parameters() if p.requires_grad and not name.startswith(('cand_', 'act_emb', 'none_ref', 'value_', 'phi_', 'priv_', 'fut_'))]
@@ -390,8 +390,8 @@ class LearnerProbe:
         started=time.perf_counter()
         original_fast=net.fast
         try:
-            # 打包 jagged CUDA 注意力通常要求半精度；诊断明确使用常规 FP32 路径。
-            # 仅此同步调用期间切换，finally 恢复，不影响随后的编译训练前向。
+            # Packed jagged CUDA attention usually needs half precision; diagnostics explicitly use the regular FP32 path.
+            # Switched only for this synchronous call and restored in finally, so the compiled training forward is unaffected.
             net.fast=False
             result=self._observe(net,data,trajs,targets,fresh,macro,version,actions,behavior_logp,advantages,policy_weights,value_modes)
             result['seconds']=time.perf_counter()-started; self.writer.submit(self.writer.append,result)
@@ -407,7 +407,7 @@ class LearnerProbe:
     def _observe(self,net,data,trajs,targets,fresh,macro,version,actions,behavior_logp,advantages,policy_weights,value_modes=None):
         import torch
         n=len(data); old=np.concatenate([t['values'] for t in trajs]); kind=data.header[:,1]
-        # 幕来自 GLOBAL 特征 0。
+        # Act comes from GLOBAL feature 0.
         glob=np.flatnonzero(data.tok_ints[:,0]==1)
         if len(glob)!=n: raise ValueError('Each observation must have exactly one GLOBAL record')
         act=np.rint(data.tok_feats[glob,0]).astype(np.int64)+1
@@ -439,7 +439,7 @@ class LearnerProbe:
                 b['value_mode']=torch.as_tensor(value_modes[idx],dtype=torch.long,device=device)
             with torch.no_grad():
                 logits,v=net(b); current=v.float().cpu().numpy(); probs=logits.float().softmax(-1)
-                # 去特权：特权特征清零，整局预生成内容（类型 17，整条记录都是特权，决策记录 259）整条去掉
+                # De-privilege: zero privileged features and drop pre-generated run content entirely (kind 17, all privileged, decision record 259)
                 public=dataclasses.replace(r,tok_priv=np.zeros_like(r.tok_priv)).drop_kind(int(TokenKind.FUTURE_CONTENT)).drop_kind(int(TokenKind.ORACLE))
                 pub_batch=collate_ragged(public).to(device)
                 if value_modes is not None:

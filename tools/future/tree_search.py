@@ -1,53 +1,52 @@
-"""第三幕双 Boss 题上的信息集树搜索（Gumbel 式，2026-11-17）。
+"""Information-set tree search (Gumbel-style) on the act 3 double-boss questions.
 
-用户：“停下吧，我们不考虑继续训练，而是考虑一下更优秀的搜索算法”；看过候选方案后：“先做树搜索”。
 
-为什么：现在的公开信息 PIMC（boss_pimc.py，愚者决策记录第 25 条测试一的老师）每个犹豫的决策只比较前几个候选，走完候选以后一律贪心推演 12 步再估值，
-连着两三步都不走贪心的打法它找不到；每个世界推演约 11 步、每步过一次网络，推理成了瓶颈（reports/局面复制无头引擎报告.md 第六节）。
-引擎有了局面快照（restore 约 1 ms）以后，可以改成树：每次模拟只在新节点上过一次网络（价值头估值 + 策略头给先验），不再贪心推演。
+Why: the public-information PIMC (boss_pimc.py, the teacher) compares only the top few candidates at each uncertain decision and always rolls out greedily for 12 steps after the candidate before scoring,
+so it cannot find lines that deviate from greedy for two or three steps in a row; each world rolls out about 11 steps with one network pass per step, making inference the bottleneck.
+With engine state snapshots (restore about 1 ms) this can become a tree: each simulation runs the network once on its new node (value head for the estimate, policy head for priors), with no greedy rollout.
 
-一、树（单观察者、随机处分叉的闭环树）
-  - 每次模拟用自己的世界：restore 根快照 + reseed（换掉以后所有随机数、重洗抽牌堆，玩家看得到的局面不变）+ first（根动作），之后按树往下走。
-    搜索只用公开信息（价值头 strip_priv、世界 reseed），同 boss_pimc，属于决策记录 214 允许的公开信息搜索。
-  - 动作按语义键认（sim_pimc.cand_keys 去掉同名序号：牌的 ID、升级、附魔、费用、区域，目标是第几个敌人等），同一个动作在不同世界里下标不同也对得上；
-    同一帧里键相同的候选（两张一样的牌）合成一个动作，先验相加，走下标最小的那个。
-  - 节点 = 父节点 + 动作 + 走完以后的公开局面签名（血量、格挡、能量、手牌、敌人的生命与格挡、决策类型、全部候选的键）。
-    确定的出牌在各个世界里得到同一个签名，共用节点；结束回合、抽牌这类随机结果不同时签名不同，分成不同的子节点（机会节点）。
-    冒烟时先做的是开环树（只按动作序列分节点）：结束回合以后各个世界的手牌不同，并进同一个节点，几乎每次模拟都碰到先验里没有的牌，所以改成闭环。
-  - 第一次到达的节点就是叶子：这一帧过一次网络，价值头的估值回传，策略头的概率存成这个节点的先验。战斗（两个 Boss）打完按 sim_pimc.terminal 记分，
-    与价值头同一尺度。只有一个候选的决策由引擎自己走过（auto_single），不进树。
+1. Tree (single-observer, closed-loop tree that branches at chance events)
+  - Each simulation uses its own world: restore the root snapshot + reseed (replace all future RNG and reshuffle the draw pile; the visible state is unchanged) + first (root action), then walk down the tree.
+    The search uses public information only (value head with strip_priv, reseeded worlds), like boss_pimc.
+  - Actions are identified by semantic key (sim_pimc.cand_keys without the duplicate sequence number: card ID, upgrade, enchantment, cost, zone, target enemy index etc.), so the same action matches across worlds even with different indices;
+    candidates in one frame with the same key (two identical cards) merge into one action, priors summed, taking the lowest index.
+  - Node = parent + action + public state signature after the action (HP, block, energy, hand, enemy HP and block, decision type, keys of all candidates).
+    Deterministic card plays give the same signature in every world and share a node; random outcomes such as end turn or draws give different signatures and separate child nodes (chance nodes).
+    The first prototype was an open-loop tree (nodes keyed by action sequence only): after end turn the worlds' hands differ but shared one node, so almost every simulation hit cards missing from the prior; hence closed loop.
+  - A node reached for the first time is a leaf: run the network on that frame once, back up the value head estimate, and store the policy head probabilities as the node's prior. When the fight (both bosses) ends it is scored by sim_pimc.terminal,
+    on the value head's scale. Single-candidate decisions are stepped by the engine (auto_single) and stay out of the tree.
 
-二、非根节点的选择（Gumbel MuZero，Danihelka et al. 2022，mctx 的 gumbel_muzero_policy）
-  π' = softmax(log 先验 + σ(补全 Q))，选 argmax_a [π'(a) − N(a) / (1 + Σ_b N(b))]；
-  补全 Q：访问过的用 Q(a)，没访问的用混合值 v_mix = (v_节点 + ΣN · Σ_访问过 π(b)Q(b) / Σ_访问过 π(b)) / (1 + ΣN)；
-  σ(q) = (c_visit + max_b N(b)) · c_scale · q̃，q̃ 是补全 Q 按本节点的最小、最大值归一到 [0, 1]（--qnorm minmax，mctx 默认）
-  或除以固定的价值幅度（--qnorm fixed，--value-range）。动作的访问次数 N 在下行时就加（并发模拟的虚拟访问），Q 只算已回传的。
+2. Selection at non-root nodes (Gumbel MuZero, Danihelka et al. 2022, gumbel_muzero_policy in mctx)
+  pi' = softmax(log prior + sigma(completed Q)), pick argmax_a [pi'(a) - N(a) / (1 + sum_b N(b))];
+  completed Q: Q(a) for visited actions, otherwise the mixed value v_mix = (v_node + sumN * sum_visited pi(b)Q(b) / sum_visited pi(b)) / (1 + sumN);
+  sigma(q) = (c_visit + max_b N(b)) * c_scale * q~, where q~ is completed Q normalized to [0, 1] by this node's min and max (--qnorm minmax, mctx default)
+  or divided by a fixed value range (--qnorm fixed, --value-range). Action visit counts N are incremented on the way down (virtual visits for concurrent simulations); Q counts only backed-up values.
 
-三、根（逐轮减半，与老师同形）
-  候选 = 前 k 个（各 ≥ pmin，按键合并后），贪心项一定在内。预算 --sims 次模拟，ceil(log2 m) 轮；每轮把这一轮的预算平分给还在的候选，
-  同一轮里各候选用同一组世界种子（共同随机数）。每轮后留贪心项与其余里得分最高的一半（--root-keep：mean 按平均回报，gumbel 按 log 先验 + σ(补全 Q)）。
-  最后的选择（--decide）：
-    kl（默认）：argmax log 先验 + Q / λ（KL 正则化的策略改进，Grill et al. 2020；只比模拟次数 ≥ --min-visits 的候选）。λ 越小越敢改：
-      离开先验 p_g 的首选、改走 p_a 的候选，要 Q_a − Q_g > λ·log(p_g / p_a)。
-    gumbel：argmax log 先验 + σ(补全 Q)（不加 Gumbel 噪声，评测用确定性版本）；
-    z：与贪心项逐世界配对、平均差超过 z 个标准误才改选（老师的判据）。树里不适用：同一回合里出牌后的局面各世界相同、叶子估值相同，
-      配对差的标准误为 0，退化成“高一点就换”（冒烟 3 道题改选 22%–30%，老师 12.5%）；同一根动作的各次模拟深度不同，回报也不是独立样本。
+3. Root (successive halving, same shape as the teacher)
+  Candidates = top k (each >= pmin, after merging by key), always including the greedy choice. Budget --sims simulations over ceil(log2 m) rounds; each round splits its budget evenly over the remaining candidates,
+  and all candidates in a round share the same world seeds (common random numbers). After each round keep the greedy choice plus the best-scoring half of the rest (--root-keep: mean = average return, gumbel = log prior + sigma(completed Q)).
+  Final choice (--decide):
+    kl (default): argmax log prior + Q / lambda (KL-regularized policy improvement, Grill et al. 2020; only candidates with >= --min-visits simulations). Smaller lambda switches more readily:
+      leaving the prior's top choice p_g for candidate p_a requires Q_a - Q_g > lambda * log(p_g / p_a).
+    gumbel: argmax log prior + sigma(completed Q) (no Gumbel noise; deterministic version for evaluation);
+    z: pair with the greedy choice world by world and switch only if the mean difference exceeds z standard errors (the teacher's criterion). Not suited to the tree: after a card play within a turn the state is identical across worlds and so are leaf values,
+      so the paired standard error is 0 and it degenerates into "switch if slightly higher" (22%-30% switches on 3 smoke-test questions vs 12.5% for the teacher); simulations of one root action also differ in depth, so returns are not independent samples.
 
-四、叶子短推演（--roll L，2026-11-17；默认 0 = 叶子直接用价值头，与以前逐位相同）
-  留出题 618 道上 32 次模拟（λ 0.03）比贪心 +5.50，但 128 次、256 次没有更好（逐题配对 −2.76、−1.92，各约 300 题），
-  怀疑叶子只靠价值头时模拟越多越会挑中价值头高估的走法。用户：“接着试”（试叶子加短推演）。
-  --roll L：到叶子时这一帧照常过网络（先验、价值头），然后按策略头最大项贪心走 L 步（单候选由引擎走过，计步同 boss_pimc 的 leaf），
-  第 L 步那一帧用价值头估值；推演中战斗打完按 terminal 记分。回传的值 = (1 − m)·叶子那一帧的价值头 + m·推演得分（--roll-mix m，默认 1，
-  即同推演搜索 W8 L12 只用推演得分；AlphaGo 用 0.5）。这次模拟展开的节点，v0（补全 Q 里没访问的动作用的混合值）改成回传的值。
+4. Short leaf rollouts (--roll L; default 0 = leaves use the value head directly, bitwise identical to before)
+  On 618 held-out questions, 32 simulations (lambda 0.03) beat greedy by +5.50, but 128 and 256 were no better (paired -2.76, -1.92, about 300 questions each);
+  the suspicion is that with value-head-only leaves, more simulations pick moves the value head overrates.
+  --roll L: at a leaf the frame goes through the network as usual (prior, value head), then greedy play by the policy head's top choice for L steps (single candidates stepped by the engine, counted as in boss_pimc's leaf),
+  scoring frame L with the value head; fights that end during the rollout are scored by terminal. Backed-up value = (1 - m) * leaf-frame value head + m * rollout score (--roll-mix m, default 1,
+  i.e. like rollout search W8 L12, rollout score only; AlphaGo used 0.5). For nodes expanded in this simulation, v0 (the mixed value used for unvisited actions in completed Q) becomes the backed-up value.
 
-  --value-ckpts（2026-11-17）：叶子与推演末端的估值取主网络与另几份网络价值头的平均（先验、推演出手、实机贪心仍只用主网络）。
-  用来看“更准的战斗价值”能不能让搜索更强（单独练战斗网络之前的便宜检验）。
-  --oracle（上限诊断）：世界不 reseed，恢复出的局面带着实机真实的未来随机数，搜索等于看得见以后的抽牌与敌人行动。
-  违反公开信息，不能当搜索用；只用来量这批题里还有多少局是“看得见未来也赢不了”的，即搜索还剩多少空间。
+  --value-ckpts: leaf and rollout-end values average the value heads of the main network and the extra networks (priors, rollout actions and real-game greedy still use the main network only).
+  Used to check whether a more accurate combat value makes the search stronger (a cheap test before training a separate combat network).
+  --oracle (upper-bound diagnostic): worlds are not reseeded, so restored states carry the real game's future RNG and the search effectively sees future draws and enemy actions.
+  This violates public information and is not a valid search; it only measures how many questions are lost even when seeing the future, i.e. the headroom left for search.
 
-五、结果与老师、贪心逐题配对：res_s*.jsonl 与 boss_pimc 同格式（id、win、searches、changed、s），i2a.py status 直接能读；另记 tree（模拟、估值、深度等）。
+5. Results are paired per question with the teacher and greedy: res_s*.jsonl has the same format as boss_pimc (id, win, searches, changed, s), readable by i2a.py status; tree stats (simulations, values, depth etc.) are recorded too.
 
-  run：.venv/bin/python -I tools/future/tree_search.py run --items 题.json --item-mod 4:0 --ckpt L1000.pt --out 目录 --shard 0/8 --sims 128
+  run: .venv/bin/python -I tools/future/tree_search.py run --items ITEMS.json --item-mod 4:0 --ckpt L1000.pt --out DIR --shard 0/8 --sims 128
 """
 from __future__ import annotations
 
@@ -68,16 +67,16 @@ MODE_COMBAT = 0
 
 
 class Node:
-    """一个公开局面。按动作记边上的统计；动作走完以后按签名分到子节点。"""
+    """A public state. Edge statistics are kept per action; after an action, child nodes are split by signature."""
     __slots__ = ("N", "Nq", "W", "out", "v0", "prior", "expanded")
 
     def __init__(self):
-        self.N: dict = {}         # 动作键 → 访问次数（下行时就加，含还没回传的）
-        self.Nq: dict = {}        # 动作键 → 已回传的次数
-        self.W: dict = {}         # 动作键 → 回报之和
-        self.out: dict = {}       # 动作键 → {签名: Node}
-        self.v0 = 0.0             # 第一次到达时价值头的估值
-        self.prior: dict = {}     # 动作键 → 先验概率（第一次到达那一帧的策略头，按键合并）
+        self.N: dict = {}         # action key -> visit count (incremented on the way down, including not yet backed up)
+        self.Nq: dict = {}        # action key -> backed-up count
+        self.W: dict = {}         # action key -> sum of returns
+        self.out: dict = {}       # action key -> {signature: Node}
+        self.v0 = 0.0             # value head estimate on first arrival
+        self.prior: dict = {}     # action key -> prior probability (policy head on the first-arrival frame, merged by key)
         self.expanded = False
 
     def q(self, k) -> float:
@@ -86,7 +85,7 @@ class Node:
 
 
 def frame_keys(o, X) -> tuple[list, dict]:
-    """这一帧每个候选的键（去掉同名序号），以及键 → 下标最小的候选。"""
+    """Key of each candidate in this frame (without the duplicate sequence number), and key -> lowest candidate index."""
     keys = [k[:-1] for k in X.cand_keys(o)]
     first: dict = {}
     for i, k in enumerate(keys):
@@ -95,7 +94,7 @@ def frame_keys(o, X) -> tuple[list, dict]:
 
 
 def signature(o, X, keys: list) -> tuple:
-    """公开局面的签名：sim_pimc.check_items（血量、格挡、能量、手牌、敌人）+ 决策类型 + 全部候选的键。"""
+    """Public state signature: sim_pimc.check_items (HP, block, energy, hand, enemies) + decision type + keys of all candidates."""
     c = X.check_items(o)
     return (int(o.decision), c["hp"], c["block"], c["energy"], tuple(c["hand"]), tuple(c["enemies"]), tuple(sorted(map(repr, keys))))
 
@@ -108,11 +107,11 @@ def merged_prior(p: np.ndarray, keys: list) -> dict:
 
 
 class TreeRunner(boss_pimc.Runner):
-    """boss_pimc.Runner 的引擎、推理与跟根（--worlds clone）照用，只换 search()。"""
+    """Reuses boss_pimc.Runner's engine, inference and root catch-up (--worlds clone); only search() is replaced."""
 
     def __init__(self, a):
         super().__init__(a)
-        # --value-ckpts：另载几份网络，叶子（及推演末端）的估值取主网络与它们价值头的平均；先验、推演出手、实机贪心仍只用主网络
+        # --value-ckpts: load extra networks; leaf (and rollout-end) values average the main network's and their value heads; priors, rollout actions and real-game greedy use the main network only
         self.vev = []
         if a.value_ckpts:
             from sts2rl.model import ModelConfig, PolicyValueNet, load_state
@@ -123,11 +122,11 @@ class TreeRunner(boss_pimc.Runner):
                 self.vev.append(self.X.make_evaluator(None, net, a.device, policy_mode=MODE_COMBAT, value_mode=MODE_COMBAT, strip_priv=True))
 
     def _values(self, frames: list, values, need: list[int]):
-        """need 里那几行的估值换成主网络与 --value-ckpts 各网络价值头的平均（其余行不用估值，不另算）。"""
+        """Replace the values of the rows in need with the average of the main and --value-ckpts value heads (other rows need no value and are not computed)."""
         if not self.vev or not need:
             return values
         sub = [frames[i] for i in need]
-        # --value-replace：只用另几份网络的价值头（主网络只给先验与出手），即单独的战斗价值网络
+        # --value-replace: use only the extra networks' value heads (main network gives priors and actions only), i.e. a separate combat value network
         acc = np.zeros(len(need)) if self.a.value_replace else np.array([float(values[i]) for i in need])
         for e in self.vev:
             _, v = e.forward(sub, [MODE_COMBAT] * len(sub))
@@ -138,10 +137,10 @@ class TreeRunner(boss_pimc.Runner):
             out[i] = float(x)
         return out
 
-    # ---------------------------------------------------------------- Gumbel 的打分
+    # ---------------------------------------------------------------- Gumbel scoring
 
     def _completed(self, node: Node, legal: list) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """legal 里各动作的 log 先验、补全 Q、访问次数。"""
+        """Log prior, completed Q and visit count for each action in legal."""
         lp = np.array([math.log(max(node.prior.get(k, 1e-6), 1e-6)) for k in legal])
         Nk = np.array([node.N.get(k, 0) for k in legal], np.float64)
         Qk = np.array([node.q(k) for k in legal])
@@ -170,7 +169,7 @@ class TreeRunner(boss_pimc.Runner):
         score = pi - Nk / (1.0 + Nk.sum())
         return legal[int(np.argmax(score))]
 
-    # ---------------------------------------------------------------- 搜索
+    # ---------------------------------------------------------------- search
 
     def search(self, base: dict, hist: list[int], root, p: np.ndarray, dec_seed: int) -> dict:
         a, P, X = self.a, self.P, self.X
@@ -189,7 +188,7 @@ class TreeRunner(boss_pimc.Runner):
         rootn.prior = prior
         rootn.expanded = True
         self.tstat = {"sims": 0, "evals": 0, "term": 0, "depth": 0, "maxd": 0, "err": 0, "nodes": 0, "chance": 0, "roll": 0, "rterm": 0}
-        ret: dict = {k: {} for k in cands}      # 根动作键 → {世界种子: 回报}
+        ret: dict = {k: {} for k in cands}      # root action key -> {world seed: return}
         alive = list(cands)
         phases = max(1, math.ceil(math.log2(len(cands))))
         used = 0
@@ -208,7 +207,7 @@ class TreeRunner(boss_pimc.Runner):
                 sc = np.array([np.mean(list(ret[k].values())) if ret[k] else -9.0 for k in rest])
             keep = [rest[i] for i in np.argsort(-sc, kind="stable")[: max(1, math.ceil(len(alive) / 2) - 1)]]
             alive = [gk] + keep
-        # 逐世界配对差（只作记录；z 判据用）
+        # paired per-world differences (recorded only; used by the z criterion)
         diff = {}
         for k in cands:
             if k == gk:
@@ -245,8 +244,8 @@ class TreeRunner(boss_pimc.Runner):
                 "depth": round(st["depth"] / max(1, st["sims"]), 2), "maxd": st["maxd"], "ms": round((time.perf_counter() - t0) * 1000.0, 1)}
 
     def _simulate(self, sims: list[dict], rootn: Node, first: dict, base: dict, hist: list[int], root, ret: dict) -> None:
-        """一批模拟（每个推演进程同时跑一个）：restore 根 + reseed + 走根动作，之后每一帧按签名找到节点，在节点上按树选动作，
-        直到第一次到达的节点（叶子）或战斗结束；叶子合成一批过网络，回传。锁步：每一轮把空闲进程派满，按进程顺序把忙着的都读一遍。"""
+        """One batch of simulations (one per rollout process): restore root + reseed + take the root action, then at each frame find the node by signature and select an action by the tree,
+        until a first-visited node (leaf) or the end of the fight; leaves are batched through the network and backed up. Lockstep: each round fills idle processes, then reads every busy process in order."""
         a, P, X = self.a, self.P, self.X
         stage = int(root.header[23])
         left0 = X.enemy_left(root)
@@ -285,7 +284,7 @@ class TreeRunner(boss_pimc.Runner):
                     del busy[j]
                     continue
                 w["left"] = X.enemy_left(o)
-                if "roll" in w:          # 叶子之后的贪心推演
+                if "roll" in w:          # greedy rollout after the leaf
                     rolls.append(j)
                     continue
                 keys, fk = frame_keys(o, X)
@@ -322,7 +321,7 @@ class TreeRunner(boss_pimc.Runner):
                     w = busy[j]
                     o = w["frame"]
                     v = float(values[i])
-                    if "roll" not in w:      # 树的叶子
+                    if "roll" not in w:      # tree leaf
                         node = w["node"]
                         fresh = not node.expanded
                         if fresh:
@@ -340,7 +339,7 @@ class TreeRunner(boss_pimc.Runner):
                         del busy[j]
                         self._backup(w, self._leaf_value(w, v), ret)
                         continue
-                    # 推演：策略头最大项（同 sim_pimc.ModelEvaluator.rollout）；自动走单候选不越过第 roll 步那一帧（同 boss_pimc._auto_cap）
+                    # rollout: policy head top choice (as sim_pimc.ModelEvaluator.rollout); auto-stepping single candidates never passes frame roll (as boss_pimc._auto_cap)
                     act = int(logits[i, : int(o.num_actions)].argmax())
                     req = {"op": "step", "action": act}
                     if a.auto_single:
@@ -349,14 +348,14 @@ class TreeRunner(boss_pimc.Runner):
                     self.tstat["roll"] += 1
 
     def _world_reqs(self, j: int, w: dict, base: dict, hist: list[int]) -> list[dict]:
-        """--oracle：世界不 reseed，恢复出的就是实机真实的未来（抽牌、敌人意图的随机数都与实机相同），只作上限诊断，不是可用的搜索。"""
+        """--oracle: worlds are not reseeded, so what is restored is the real game's actual future (same RNG for draws and enemy intents); upper-bound diagnostic only, not a usable search."""
         reqs = super()._world_reqs(j, w, base, hist)
         if self.a.oracle:
             reqs[-1].pop("reseed", None)
         return reqs
 
     def _leaf_value(self, w: dict, v: float) -> float:
-        """没有推演时就是 v；推演的模拟回传 (1 − m)·叶子价值头 + m·推演得分，并把这次展开的节点的 v0 改成它。"""
+        """Without rollouts this is v; rollout simulations back up (1 - m) * leaf value head + m * rollout score, and set v0 of the node expanded this time to it."""
         r = w.get("roll")
         if r is None:
             return v
@@ -377,7 +376,7 @@ class TreeRunner(boss_pimc.Runner):
         self.tstat["maxd"] = max(self.tstat["maxd"], d)
 
     def _abort(self, w: dict) -> None:
-        """推演进程出错：这次模拟作废，下行时加的访问次数撤回。"""
+        """Rollout process error: this simulation is discarded and the visit counts added on the way down are reverted."""
         for node, k in w.get("path", []):
             node.N[k] -= 1
         self.tstat["err"] += 1
@@ -404,7 +403,7 @@ def run(a) -> None:
                 except ValueError:
                     pass
     todo = [it for it in todo if it["id"] not in done]
-    print(f"分片 {k}/{n}：{len(todo)} 题待打（树搜索，{a.sims} 次模拟，decide {a.decide}，λ {a.lam}，叶子推演 {a.roll} 步 m {a.roll_mix}）", flush=True)
+    print(f"shard {k}/{n}: {len(todo)} questions to play (tree search, {a.sims} simulations, decide {a.decide}, lambda {a.lam}, leaf rollout {a.roll} steps m {a.roll_mix})", flush=True)
     if not todo:
         return
     R = TreeRunner(a)
@@ -424,10 +423,10 @@ def run(a) -> None:
             if lab:
                 lab.flush()
             if i % 10 == 0:
-                print(f"{time.strftime('%H:%M:%S')} 分片 {k}：{i + 1}/{len(todo)}，{time.time() - t0:.0f} 秒", flush=True)
+                print(f"{time.strftime('%H:%M:%S')} shard {k}: {i + 1}/{len(todo)}, {time.time() - t0:.0f} s", flush=True)
     finally:
         R.close()
-    print("完", flush=True)
+    print("done", flush=True)
 
 
 def main() -> None:
@@ -441,23 +440,23 @@ def main() -> None:
     r.add_argument("--item-mod", default=""); r.add_argument("--limit", type=int, default=0); r.add_argument("--policy-seed", type=int, default=0)
     r.add_argument("--tau", type=float, default=0.9); r.add_argument("--k", type=int, default=4); r.add_argument("--z", type=float, default=2.0)
     r.add_argument("--cap", type=int, default=3000)
-    r.add_argument("--sims", type=int, default=128, help="每个犹豫决策的模拟次数（0 = 不搜，等于贪心）")
+    r.add_argument("--sims", type=int, default=128, help="simulations per uncertain decision (0 = no search, i.e. greedy)")
     r.add_argument("--decide", choices=["kl", "z", "gumbel"], default="kl",
-                   help="根上最后怎么选：kl = log 先验 + Q/λ；z = 与贪心逐世界配对过 z 个标准误（老师的判据，树里不适用，见文件头）；gumbel = log 先验 + σ(补全 Q)")
-    r.add_argument("--lam", type=float, default=0.03, help="kl 的 λ（价值尺度同 sim_pimc.terminal）"); r.add_argument("--min-visits", type=int, default=4)
-    r.add_argument("--root-keep", choices=["mean", "gumbel"], default="mean", help="逐轮减半时留哪些候选")
+                   help="final choice at the root: kl = log prior + Q/lambda; z = paired with greedy per world beyond z standard errors (the teacher's criterion, not suited to the tree, see module docstring); gumbel = log prior + sigma(completed Q)")
+    r.add_argument("--lam", type=float, default=0.03, help="kl lambda (value scale as in sim_pimc.terminal)"); r.add_argument("--min-visits", type=int, default=4)
+    r.add_argument("--root-keep", choices=["mean", "gumbel"], default="mean", help="which candidates to keep in successive halving")
     r.add_argument("--qnorm", choices=["minmax", "fixed"], default="minmax"); r.add_argument("--value-range", type=float, default=2.5)
     r.add_argument("--c-visit", type=float, default=50.0); r.add_argument("--c-scale", type=float, default=0.1)
-    r.add_argument("--max-depth", type=int, default=200, help="一次模拟最多走几条树边（超过就在那一帧估值，不再展开）")
-    r.add_argument("--roll", type=int, default=0, help="叶子之后贪心推演几步再用价值头估值（0 = 叶子直接估值，见文件头第四节）")
-    r.add_argument("--roll-mix", type=float, default=1.0, help="回传值里推演得分的权重 m（其余 1 − m 给叶子那一帧的价值头）")
-    r.add_argument("--value-replace", action="store_true", help="叶子估值只用 --value-ckpts 的网络（不与主网络平均）：单独的战斗价值网络")
-    r.add_argument("--keep-top", action="store_true", help="世界 reseed 时不洗已知的抽牌堆顶（被效果放到顶部、玩家知道位置的牌；同 boss_pimc --keep-top）")
-    r.add_argument("--value-ckpts", default="", help="另几份检查点（逗号分隔）：叶子估值取主网络与它们价值头的平均（先验、出手仍用主网络）")
-    r.add_argument("--oracle", action="store_true", help="上限诊断：世界不 reseed，搜索看得到实机真实的未来随机数（违反公开信息，不能当搜索用）")
-    r.add_argument("--labels", action="store_true", help="每个搜过的根记一行（含根帧原始字节，很大）")
+    r.add_argument("--max-depth", type=int, default=200, help="max tree edges per simulation (beyond that the frame is valued and not expanded)")
+    r.add_argument("--roll", type=int, default=0, help="greedy rollout steps after a leaf before value-head scoring (0 = score the leaf directly; see section 4 of the module docstring)")
+    r.add_argument("--roll-mix", type=float, default=1.0, help="weight m of the rollout score in the backed-up value (the remaining 1 - m goes to the leaf-frame value head)")
+    r.add_argument("--value-replace", action="store_true", help="leaf values use only the --value-ckpts networks (not averaged with the main network): a separate combat value network")
+    r.add_argument("--keep-top", action="store_true", help="world reseeds do not shuffle the known top of the draw pile (cards placed on top by effects; as boss_pimc --keep-top)")
+    r.add_argument("--value-ckpts", default="", help="extra checkpoints (comma-separated): leaf values average the main and their value heads (priors and actions still use the main network)")
+    r.add_argument("--oracle", action="store_true", help="upper-bound diagnostic: worlds are not reseeded, so the search sees the real future RNG (violates public information; not a usable search)")
+    r.add_argument("--labels", action="store_true", help="record one line per searched root (includes raw root frame bytes; large)")
     a = ap.parse_args()
-    # boss_pimc.Runner 要的其余参数：局面复制跟根、单候选由引擎走过；不贪心推演（leaf 0 只影响 _auto_cap：不设上限）
+    # remaining arguments for boss_pimc.Runner: root catch-up by state cloning, single candidates stepped by the engine; no greedy rollout (leaf 0 only affects _auto_cap: no cap)
     a.no_search = False; a.warm = True; a.worlds = "clone"; a.async_ = False; a.async_wait = 0.0; a.auto_single = True
     a.residual = ""; a.residual_scale = 1.0; a.temp = 0.0; a.save_frames = False; a.sims0 = 1; a.rounds = 1; a.leaf = 0
     {"run": run}[a.cmd](a)

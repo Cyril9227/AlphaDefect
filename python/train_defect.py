@@ -1,4 +1,4 @@
-"""Defect 战斗课程训练入口：python -I train_defect.py [--参数 值 ...]，参数见 sts2rl/config.py。"""
+"""Defect combat-curriculum training entry point: python -I train_defect.py [--option value ...]; options in sts2rl/config.py."""
 import os
 import sys
 

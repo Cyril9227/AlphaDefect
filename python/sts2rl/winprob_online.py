@@ -1,11 +1,11 @@
-"""训练里的胜率势能（2026-10-29 起，决策记录 189）：胜率小模型与主模型一起训练，给整局做势能塑形。
+"""Win-probability potential during training (since 2026-10-29, decision record 189): a small win-probability model trained alongside the main model, used for potential-based shaping of full runs.
 
-势能 Φ(s) = 系数 × 胜率模型预测的通关概率；整局里每一步的奖励加 Φ(下一步) − Φ(这一步)，对局结束时 Φ = 0，
-整局合计 = −Φ(开局)，与策略无关，所以不改变最优策略（基于势能的塑形），只把“这一步让通关更可能还是更不可能”提前告诉策略。
+Potential Φ(s) = coefficient x the model's predicted win probability; each full-run step's reward gets Φ(next) − Φ(this), with Φ = 0 at game end,
+so the run total is −Φ(start), independent of the policy: the optimal policy is unchanged (potential-based shaping); it just tells the policy earlier whether a step made winning more or less likely.
 
-模型与特征同 tools/winprob/winprob.py（离线训练的实时胜率模型，直播侧栏用），离线训好的权重可以直接载入当初始值；
-特征直接从观测算（不经回放的 describe），牌组在战斗中沿用最近一次战斗外的（carry）。在线训练只用通关头：
-标签是这一局最后有没有通关（训练整局按概率采样，比贪心评测的胜率低）。
+Model and features as in tools/winprob/winprob.py (the offline live win-rate model used by the stream sidebar); offline weights can be loaded as initialization.
+Features are computed directly from observations (not via replay describe); in combat the deck carries over from the latest out-of-combat one. Online training uses only the win head:
+label = whether this run was eventually won (training samples from the policy, so the win rate is lower than greedy eval).
 """
 from __future__ import annotations
 
@@ -21,18 +21,18 @@ from sts2env.protocol import TokenKind, Zone
 ROOM_MONSTER, ROOM_ELITE, ROOM_BOSS = 1, 2, 3
 BAGS = ("deck", "rel", "pot", "pow", "en")
 N_SCALAR = 29
-WIN_HEAD = 2        # 三个输出头里的通关头（另两个为赢下当前战斗、打过下一个 Boss，在线训练不用）
+WIN_HEAD = 2        # the win head among three outputs (the others, winning the current fight and beating the next Boss, are unused online)
 
 
 def checkpoint(o) -> tuple[int, int, int]:
-    """算势能的时刻：战斗外的每个决策（层、0、决策类型）与战斗中每回合的第一个决策（层、回合、−1）。
-    只在这些时刻更新 Φ，中间的步不加塑形：每局合计仍是 −Φ(开局)，不改变最优策略，算力约为每步都算的三分之一。"""
+    """When to compute the potential: every out-of-combat decision (floor, 0, decision type) and the first decision of each combat turn (floor, turn, -1).
+    Φ is updated only at these points with no shaping in between: the run total is still −Φ(start), the optimal policy is unchanged, and it costs about a third of computing every step."""
     g = o.tok_feats[int(np.argmax(o.tok_ints[:, 0] == TokenKind.GLOBAL))]
     return (int(g[1]), int(g[9]), -1) if g[13] else (int(g[1]), 0, int(o.header[1]))
 
 
 def deck_of(o) -> list[int] | None:
-    """战斗外的牌组（词表编号）；战斗中返回 None（沿用最近一次战斗外的）。"""
+    """Out-of-combat deck (vocab ids); None in combat (carry over the latest out-of-combat one)."""
     ti = o.tok_ints
     g = o.tok_feats[np.flatnonzero(ti[:, 0] == TokenKind.GLOBAL)[0]]
     if g[13]:
@@ -41,8 +41,8 @@ def deck_of(o) -> list[int] | None:
 
 
 def features(o, deck: list[int], n_up: int = 0) -> tuple[list[float], dict[str, list[int]]]:
-    """一个观测 → (数值特征, 各袋子的词表编号)，与 tools/winprob/winprob.py 的 featurize_step 同义。
-    n_up 为牌组里升级过的张数（与 deck 一起在战斗外记下）。"""
+    """One observation -> (numeric features, vocab ids per bag), equivalent to featurize_step in tools/winprob/winprob.py.
+    n_up is the number of upgraded cards in the deck (recorded with deck out of combat)."""
     ti, tf = o.tok_ints, o.tok_feats
     kind, vid, zone, owner = ti[:, 0], ti[:, 1], ti[:, 2], ti[:, 3]
     g = tf[int(np.argmax(kind == TokenKind.GLOBAL))].tolist()
@@ -55,7 +55,7 @@ def features(o, deck: list[int], n_up: int = 0) -> tuple[list[float], dict[str, 
         idx = np.flatnonzero(en_mask)
         if len(idx):
             en_ids = vid[idx].tolist(); e_hp = float(tf[idx, 0].sum()); e_m = float(np.maximum(1.0, tf[idx, 1]).sum()); e_b = float(tf[idx, 2].sum())
-            mv = (kind == TokenKind.MOVE) & (tf[:, 0] == 0)                 # 来袭伤害：招式预告第 0 步按概率加权（单次伤害 × 次数）
+            mv = (kind == TokenKind.MOVE) & (tf[:, 0] == 0)                 # incoming damage: step 0 of move intents, probability-weighted (damage per hit x hits)
             mv &= np.isin(owner, idx)
             if mv.any():
                 f = tf[mv]
@@ -84,7 +84,7 @@ def upgraded(o) -> int:
 
 
 def collate(rows: list[tuple[list[float], dict]], device) -> dict:
-    """若干行 → 模型输入（各袋子拼成一维，另给所属样本下标）。"""
+    """Rows -> model inputs (bags flattened to 1D, plus each item's sample index)."""
     out = {"scal": torch.from_numpy(np.asarray([r[0] for r in rows], np.float32).reshape(len(rows), N_SCALAR)).to(device)}
     for b in BAGS:
         lists = [r[1][b] for r in rows]
@@ -96,7 +96,7 @@ def collate(rows: list[tuple[list[float], dict]], device) -> dict:
 
 
 class WinProb(nn.Module):
-    """同 tools/winprob/winprob.py 的 WinProb（参数名一致，离线权重可直接载入）。"""
+    """Same as WinProb in tools/winprob/winprob.py (same parameter names, offline weights load directly)."""
 
     def __init__(self, vocab_size: int = 2304, d: int = 16, hidden: int = 64, dropout: float = 0.0):
         super().__init__()
@@ -123,7 +123,7 @@ def build(args: dict | None = None) -> WinProb:
 
 @torch.no_grad()
 def predict(net: WinProb, rows: list, device) -> np.ndarray:
-    """通关概率。"""
+    """Win probability."""
     if not rows:
         return np.zeros(0, np.float32)
     net.eval()
@@ -131,7 +131,7 @@ def predict(net: WinProb, rows: list, device) -> np.ndarray:
 
 
 def train_step(net: WinProb, opt, rows: list, y: np.ndarray, w: np.ndarray, device) -> float:
-    """在线训练一步：只训通关头，按样本权重（每局每层合计为 1）加权的对数损失。"""
+    """One online training step: win head only, log loss weighted by sample weight (each run's floors sum to 1)."""
     net.train()
     z = net(collate(rows, device))[:, WIN_HEAD]
     yt, wt = torch.tensor(y, dtype=torch.float32, device=device), torch.tensor(w, dtype=torch.float32, device=device)

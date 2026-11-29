@@ -1,14 +1,14 @@
-"""把一批变长观测整理成网络输入。
+"""Collate a batch of variable-length observations into network inputs.
 
-注意力只作用于“核心记录”：全局、生物、手牌、出牌区、供选择区、充能球、药水、地图节点、选项。
-抽牌堆、弃牌堆、消耗堆、牌组、已有遗物按区域汇总；能力加到所属生物上；招式预告经单独的映射加到所属怪物上。
-候选引用的记录若不在核心里（如从弃牌堆选牌），用它自身的嵌入。
+Attention runs only over "core records": global, creatures, hand, play area, choice area, orbs, potions, map nodes, options.
+Draw, discard and exhaust piles, deck and owned relics are pooled per zone; powers are added to their creature; move intents are added to their monster through a separate projection.
+A candidate referencing a non-core record (e.g. picking from the discard pile) uses that record's own embedding.
 
-记录和候选都不填充，整批首尾相接成一维；只有进注意力的核心记录按批填充为 [B, K]。
-整局观测的牌组、牌堆很长，按最长一条填充会让嵌入张量大几倍，显存和算力大半耗在填充上。
-汇总、能力归属、特权汇总所需的下标和权重都在这里用 numpy 预先算好。
-注意力按核心记录数分组、各组只填充到组内最长：地图决策有六七十个核心记录（地图节点），其余多在十个左右，
-整批按最长填充会让注意力的计算量多出好几倍。
+Records and candidates are not padded but concatenated across the batch into 1D; only core records entering attention are padded per batch to [B, K].
+Full-run decks and piles are long, so padding to the longest would inflate the embedding tensor several times and waste most memory and compute on padding.
+Indices and weights for pooling, power ownership and privileged pooling are all precomputed here in numpy.
+Attention is grouped by core-record count with each group padded only to its own longest: map decisions have 60-70 core records (map nodes) while most others have about ten,
+so padding the whole batch to the longest would multiply attention cost several times.
 """
 from __future__ import annotations
 
@@ -19,56 +19,56 @@ import numpy as np
 
 from sts2env.protocol import CAND_FEATS, CAND_INTS, HEADER_INTS, DecisionKind, Obs, TokenKind, Zone
 
-# 汇总槽：0 抽牌堆，1 弃牌堆，2 消耗堆，3 牌组，4 已有遗物，5 能力（不进汇总，加到所属生物上）
+# Pooling slots: 0 draw pile, 1 discard pile, 2 exhaust pile, 3 deck, 4 owned relics, 5 powers (not pooled; added to their creature)
 N_POOLS = 5
 ROOM_BOSS = 3  # RoomType.Boss in global observation feature 14.
 POOL_OF_ZONE = {Zone.DRAW: 0, Zone.DISCARD: 1, Zone.EXHAUST: 2, Zone.DECK: 3}
 
 
-# 局外帧扩展注意力（决策记录 262，ModelConfig.macro_attend）：局外决策帧里牌组、已有遗物、本幕出怪池、商店里买不起的商品也作为核心记录进注意力；
-# 任何帧里被候选直接引用的记录（如战斗里从弃牌堆、抽牌堆选牌）也进注意力
-# （原来的汇总槽、加到全局记录的通路照旧保留），另在每个局外帧末尾合成本幕 Boss 记录（类型 BOSS_REF，词表 ID 为 Boss 遭遇，特征 0 为第几个 Boss）。
-# ATTEND 为 collate_ragged 的默认值，由 PolicyValueNet 建网时按配置设好；组出的批次记下实际用的值，网络前向时核对，对不上就报错
+# Extended attention for out-of-combat frames (decision record 262, ModelConfig.macro_attend): in out-of-combat frames the deck, owned relics, this act's encounter pool and unaffordable shop items also enter attention as core records;
+# in any frame, records directly referenced by candidates (e.g. picking from discard/draw pile in combat) also enter attention
+# (the original pooling slots and global-record paths are kept); each out-of-combat frame also gets a synthesized act-Boss record at the end (kind BOSS_REF, vocab ID = Boss encounter, feature 0 = which Boss).
+# ATTEND is collate_ragged's default, set by PolicyValueNet from config when building; collated batches record the value used and the forward pass checks it, raising on mismatch
 ATTEND = False
 BOSS_REF = 18
 
 
-# 牌组打分用的局面视图（deck_view）的决策类型：不对应引擎的任何决策，网络用它区分“给局面打分”和“做决策”
+# Decision type for deck-scoring state views (deck_view): matches no engine decision; lets the network tell "score a state" from "make a decision"
 DECK_VIEW = 13
 
 
 def deck_view(o: Obs) -> Obs:
-    """牌组打分的输入：只留玩家自己的状态（全局、角色、牌组、遗物、药水），去掉地图、选项、供选择的牌和候选。
-    同一个局面不论停在选路线、选牌还是商店，打分的输入都一样；只在战斗之外使用。"""
+    """Deck-scoring input: keep only the player's own state (global, character, deck, relics, potions); drop map, options, offered cards and candidates.
+    The same state gives the same input whether paused at route choice, card pick or shop; only used out of combat."""
     k, z = o.tok_ints[:, 0], o.tok_ints[:, 2]
     keep = ((k == TokenKind.GLOBAL) | ((k == TokenKind.CREATURE) & (z == Zone.ALLY)) | ((k == TokenKind.CARD) & (z == Zone.DECK))
             | (((k == TokenKind.RELIC) | (k == TokenKind.POTION)) & (z == Zone.ALLY)))
     ti, tf = o.tok_ints[keep].copy(), o.tok_feats[keep].copy()
     ti[:, 3] = -1
-    tf[ti[:, 0] == TokenKind.GLOBAL, 14:22] = 0         # 当前房间类型、已选数量随决策而变，与局面无关（格式 29 的新列 22–29 不在其内）
+    tf[ti[:, 0] == TokenKind.GLOBAL, 14:22] = 0         # current room type and selection count vary by decision, not by state (format 29's new columns 22-29 are not included)
     h = o.header.copy(); h[1] = DECK_VIEW; h[2] = int(keep.sum()); h[3] = 0
     return Obs(h, ti, tf, o.tok_priv[keep].copy(), np.zeros((0, CAND_INTS), np.int32), np.zeros((0, CAND_FEATS), np.float32))
 
 
 def token_role(kind: np.ndarray, zone: np.ndarray) -> np.ndarray:
-    """每条记录的角色：-5 整局预生成内容（特权，只进价值头），-4 出怪池（加到全局记录，不进注意力），-3 招式预告（加到所属怪物），
-    -2 能力与战斗计数（加到所属生物），0..4 汇总槽，-1 核心。"""
+    """Role of each record: -5 pre-generated run content (privileged, value head only), -4 encounter pool (added to global record, no attention), -3 move intent (added to its monster),
+    -2 powers and combat counters (added to their creature), 0..4 pooling slots, -1 core."""
     role = np.full(kind.shape, -1, dtype=np.int64)
     card = kind == TokenKind.CARD
     for z, slot in POOL_OF_ZONE.items():
         role[card & (zone == z)] = slot
     role[(kind == TokenKind.RELIC) & (zone == Zone.ALLY)] = 4
-    role[(kind == TokenKind.POWER) | (kind == TokenKind.COMBAT_STAT)] = -2      # 战斗计数（版本 11）与能力一样加到所属生物
+    role[(kind == TokenKind.POWER) | (kind == TokenKind.COMBAT_STAT)] = -2      # combat counters (format 11) are added to their creature like powers
     role[kind == TokenKind.MOVE] = -3
     role[kind == TokenKind.ENCOUNTER_POOL] = -4
     role[kind == TokenKind.FUTURE_CONTENT] = -5
-    role[kind == TokenKind.ORACLE] = -6         # 预知记录（决策记录 280），同样只进价值头
+    role[kind == TokenKind.ORACLE] = -6         # oracle records (decision record 280), also value head only
     return role
 
 
 def fut_code(tf: np.ndarray) -> np.ndarray:
-    """整局预生成内容记录（类型 17）的位置编码：特征 0 第几幕之后（0–2）、1 类别（0–4）、2 本类里的先后（0–7）、3 是否弱池位，
-    合成 0 .. FUT_CODES−1 的一个编号（model.FUT_CODES = 3 × 5 × 8 × 2）。特征是原值（未压缩）。"""
+    """Position code of pre-generated run content records (kind 17): feature 0 after which act (0-2), 1 category (0-4), 2 order within category (0-7), 3 weak-pool slot,
+    combined into one code in 0 .. FUT_CODES-1 (model.FUT_CODES = 3 x 5 x 8 x 2). Features are raw (uncompressed)."""
     off = np.clip(np.rint(tf[:, 0]), 0, 2).astype(np.int64)
     cat = np.clip(np.rint(tf[:, 1]), 0, 4).astype(np.int64)
     order = np.clip(np.rint(tf[:, 2]), 0, 7).astype(np.int64)
@@ -77,81 +77,81 @@ def fut_code(tf: np.ndarray) -> np.ndarray:
 
 
 def _pad_cf(cf: np.ndarray) -> np.ndarray:
-    """候选特征补齐到 CAND_FEATS 列：版本 18 及以前的帧（旧采集端、留存的观测）每个候选 8 个特征，版本 19 起 12 个（决策记录 227）。"""
+    """Pad candidate features to CAND_FEATS columns: frames of format 18 and earlier (old actors, stored observations) have 8 per candidate, 12 from format 19 (decision record 227)."""
     return cf if cf.shape[1] >= CAND_FEATS else np.pad(cf, ((0, 0), (0, CAND_FEATS - cf.shape[1])))
 
 
 def squash(x: np.ndarray) -> np.ndarray:
-    """数值特征统一做符号对数压缩，避免生命值、伤害等大数值主导。"""
-    # 先截到 ±1e4（R2-编码第五节：瀑布巨兽倒地时生命 999,999,999，压缩后约 20.7，正常最大约 7；只影响这类离谱的值）
+    """Sign-log compress all numeric features so large values like HP and damage do not dominate."""
+    # Clip to ±1e4 first (a downed Waterfall Giant has 999,999,999 HP, ~20.7 compressed vs a normal max of ~7; only affects such absurd values)
     return np.sign(x) * np.log1p(np.minimum(np.abs(x), 1e4))
 
 
 @dataclass
 class Batch:
-    """B 为步数，S 为整批记录总数，C 为候选总数，K 为最大核心数，M 为最大候选数。"""
+    """B = steps, S = total records in the batch, C = total candidates, K = max core count, M = max candidates."""
     tok_ints: np.ndarray      # [S, 5]
-    tok_feats: np.ndarray     # [S, 16]（已压缩）
-    pw_src: np.ndarray        # [P] 能力记录（整批下标）
-    pw_dst: np.ndarray        # [P] 其所属生物（整批下标）
-    mv_src: np.ndarray        # [V] 招式预告记录（整批下标）
-    mv_dst: np.ndarray        # [V] 其所属怪物（整批下标）
-    pool_tok: np.ndarray      # [Q] 进汇总槽的记录
-    pool_dst: np.ndarray      # [Q] 汇总槽（步 × N_POOLS + 槽）
-    pool_cnt: np.ndarray      # [B, N_POOLS] 各槽记录数
-    core_idx: np.ndarray      # [B, K] 核心记录（整批下标，填充为 0）
+    tok_feats: np.ndarray     # [S, 16] (compressed)
+    pw_src: np.ndarray        # [P] power records (batch indices)
+    pw_dst: np.ndarray        # [P] their owning creatures (batch indices)
+    mv_src: np.ndarray        # [V] move intent records (batch indices)
+    mv_dst: np.ndarray        # [V] their owning monsters (batch indices)
+    pool_tok: np.ndarray      # [Q] records going into pooling slots
+    pool_dst: np.ndarray      # [Q] pooling slot (step x N_POOLS + slot)
+    pool_cnt: np.ndarray      # [B, N_POOLS] records per slot
+    core_idx: np.ndarray      # [B, K] core records (batch indices, padded with 0)
     core_mask: np.ndarray     # [B, K]
     cand_ints: np.ndarray     # [C, 5]
     cand_feats: np.ndarray    # [C, 4]
-    cand_step: np.ndarray     # [C] 所属步
-    cand_slot: np.ndarray     # [C] 在本步候选中的序号
-    cand_a: np.ndarray        # [C] 记录 A 在“上下文表示 [S] + 记录嵌入 [S]”拼接表中的位置（核心记录引用前者）；无引用为 -1
+    cand_step: np.ndarray     # [C] owning step
+    cand_slot: np.ndarray     # [C] index among this step's candidates
+    cand_a: np.ndarray        # [C] position of record A in the concatenated table "context reprs [S] + record embeddings [S]" (core records use the former); -1 if none
     cand_b: np.ndarray        # [C]
-    has_cand: np.ndarray      # [B] 本步有候选
-    draw_tok: np.ndarray      # [D] 抽牌堆里的记录（特权汇总用）
+    has_cand: np.ndarray      # [B] step has candidates
+    draw_tok: np.ndarray      # [D] draw-pile records (for privileged pooling)
     draw_step: np.ndarray     # [D]
-    draw_w: np.ndarray        # [D] 按真实位置的权重，顶部大
+    draw_w: np.ndarray        # [D] weights by true position, larger at the top
     draw_wsum: np.ndarray     # [B]
     decision: np.ndarray      # [B]
-    mode: np.ndarray          # [B] 0 战斗课程，1 整局
-    macro: np.ndarray         # [B] 整局里的局外决策（选路线、抓牌、事件、商店、休息处），用单独的策略头和价值头
-    glob_tok: np.ndarray      # [G] 全局记录（整批下标）
-    glob_boss: np.ndarray     # [G, 2] 其所在步的本幕 Boss、第二个 Boss（词表 ID，没有为 0）
+    mode: np.ndarray          # [B] 0 combat curriculum, 1 full run
+    macro: np.ndarray         # [B] out-of-combat decisions in full runs (route, card pick, event, shop, rest site), using separate policy and value heads
+    glob_tok: np.ndarray      # [G] global records (batch indices)
+    glob_boss: np.ndarray     # [G, 2] act Boss and second Boss of their step (vocab IDs, 0 if none)
     width: int                # M
-    groups: list              # 注意力分组：[(步下标, 组内最大核心数), ...]
-    # 版本 11 特权（只进价值头）：全局记录上预抽的下一场普通战、精英战，推演出的怪物下一招（招式记录特权特征 0 为 1、1 为 1）
-    # 版本 14：全局记录所在步的本幕遭遇历史（头部 18–22）：普通战、精英战场数与还剩几场弱池普通战（已压缩），最近一场普通战、精英战（词表 ID）
+    groups: list              # attention groups: [(step indices, max core count in group), ...]
+    # Format 11 privileged (value head only): pre-rolled next normal and elite fights on the global record, simulated next monster move (move record privileged features 0 = 1, 1 = 1)
+    # Format 14: this act's encounter history for the global record's step (header 18-22): normal and elite fight counts, weak-pool normal fights left (compressed), latest normal and elite fight (vocab IDs)
     glob_hist: np.ndarray = None      # [G, 3]
     glob_last: np.ndarray = None      # [G, 2]
-    # 版本 15：本幕已经打赢的 Boss 数、还要打的 Boss 数（头部 24、25；战斗模式的 Boss 练习按这次实际要打的场数）
+    # Format 15: Bosses beaten and remaining this act (header 24, 25; combat-mode Boss practice uses the actual number of fights this time)
     glob_stage: np.ndarray = None     # [G, 2]
-    # 版本 16：出牌途中能否抽牌（头部 26）、手牌空位 / 10（头部 27）；更早的帧按能抽牌、空位按手牌张数算（决策记录 204）
+    # Format 16: can draw mid-play (header 26), free hand slots / 10 (header 27); older frames assume drawable and slots from hand size (decision record 204)
     glob_draw: np.ndarray = None      # [G, 2]
-    glob_shop: np.ndarray = None      # [G, 2] 版本 17：商店删牌次数 / 5、下一次删牌价格 / 300
-    glob_v18: np.ndarray = None       # [G, 2] 版本 18：还没领的卡牌奖励个数 / 3、下回合名义抽牌张数 / 10
-    glob_v19: np.ndarray = None       # [G, 2] 版本 19：留到下回合的手牌张数 / 10、下回合实际能进手的张数 / 10（决策记录 227）
-    # 版本 16：遗物交换商换回的遗物（选项记录特征 15 的词表 ID；特征会被 squash，这里取原值另传，决策记录 205）
-    gain_tok: np.ndarray = None       # [Q] 选项记录（整批下标）
+    glob_shop: np.ndarray = None      # [G, 2] format 17: shop removals / 5, next removal price / 300
+    glob_v18: np.ndarray = None       # [G, 2] format 18: unclaimed card rewards / 3, nominal next-turn draw / 10
+    glob_v19: np.ndarray = None       # [G, 2] format 19: hand cards retained to next turn / 10, cards actually entering hand next turn / 10 (decision record 227)
+    # Format 16: relic received from the relic trader (vocab ID in option record feature 15; features get squashed, so the raw value is passed separately; decision record 205)
+    gain_tok: np.ndarray = None       # [Q] option records (batch indices)
     gain_id: np.ndarray = None        # [Q]
-    # 版本 15：出怪池记录（整批下标）与其所在步的全局记录（整批下标）
+    # Format 15: encounter pool records (batch indices) and the global record of their step (batch indices)
     enc_src: np.ndarray = None        # [E]
     enc_dst: np.ndarray = None        # [E]
-    priv_enc: np.ndarray = None       # [G, 2] 遭遇词表 ID
+    priv_enc: np.ndarray = None       # [G, 2] encounter vocab IDs
     priv_enc_step: np.ndarray = None  # [G]
-    roll_tok: np.ndarray = None       # [R] 招式记录（整批下标）
+    roll_tok: np.ndarray = None       # [R] move records (batch indices)
     roll_step: np.ndarray = None      # [R]
-    # 整局预生成内容（决策记录 259，特权，只进价值头）：类型 17 的记录（整批下标）、所在步、位置编码、按步平均的权重（1 / 这一步的记录数）
+    # Pre-generated run content (decision record 259, privileged, value head only): kind-17 records (batch indices), step, position code, per-step averaging weight (1 / records in the step)
     fut_tok: np.ndarray = None        # [F]
     fut_step: np.ndarray = None       # [F]
     fut_code: np.ndarray = None       # [F]
     fut_w: np.ndarray = None          # [F]
-    # 预知记录（决策记录 280，特权，只进价值头）：类型 20 的记录（整批下标）、所在步、类别 × 先后的编号、子类、按步平均的权重
+    # Oracle records (decision record 280, privileged, value head only): kind-20 records (batch indices), step, category x order code, subtype, per-step averaging weight
     orc_tok: np.ndarray = None        # [O]
     orc_step: np.ndarray = None       # [O]
     orc_slot: np.ndarray = None       # [O]
     orc_sub: np.ndarray = None        # [O]
     orc_w: np.ndarray = None          # [O]
-    attend: bool = False              # 组批时是否按局外帧扩展注意力（决策记录 262），网络前向时与 ModelConfig.macro_attend 核对
+    attend: bool = False              # whether collation used extended out-of-combat attention (decision record 262); checked against ModelConfig.macro_attend in forward
 
     act3_boss_combat: np.ndarray | None = None
 
@@ -181,8 +181,8 @@ class Batch:
 
 @dataclass
 class Ragged:
-    """一组观测的拼接形式：各段数组首尾相接，用偏移量分界。可直接跨进程传输，组批时全向量化。"""
-    header: np.ndarray        # [N, 24] int32（版本 13 及以前的帧解析时补 0）
+    """Concatenated form of a set of observations: arrays laid end to end, delimited by offsets. Can be sent across processes directly; collation is fully vectorized."""
+    header: np.ndarray        # [N, 24] int32 (padded with 0 when parsing frames of format 13 and earlier)
     tok_ints: np.ndarray      # [ΣT, 5]
     tok_feats: np.ndarray     # [ΣT, 16]
     tok_priv: np.ndarray      # [ΣT, 2]
@@ -190,7 +190,7 @@ class Ragged:
     cand_ints: np.ndarray     # [ΣM, 5]
     cand_feats: np.ndarray    # [ΣM, 4]
     cand_off: np.ndarray      # [N+1]
-    mode: np.ndarray | None = None   # [N] 对局模式：0 战斗课程，1 整局（由采集进程填写）
+    mode: np.ndarray | None = None   # [N] game mode: 0 combat curriculum, 1 full run (filled in by the actor)
 
     def __len__(self) -> int:
         return self.header.shape[0]
@@ -223,8 +223,8 @@ class Ragged:
                       np.concatenate([p.modes() for p in parts]))
 
     def drop_kind(self, kind: int) -> "Ragged":
-        """去掉某一类记录（如类型 17 的整局预生成内容），头部记录数与偏移量随之改。只用于每步排在最后输出的类型（引擎最后才写它们），
-        这样其余记录在本步内的下标不变，候选与所属记录的引用照常有效。"""
+        """Drop one kind of record (e.g. kind-17 pre-generated run content), updating header record counts and offsets. Only for kinds output last in each step (the engine writes them last),
+        so other records keep their in-step indices and candidate / owner references stay valid."""
         keep = self.tok_ints[:, 0] != kind
         if keep.all():
             return self
@@ -235,7 +235,7 @@ class Ragged:
                       self.cand_ints, self.cand_feats, self.cand_off, self.modes())
 
     def select(self, idx: np.ndarray) -> "Ragged":
-        """取第 idx 步（任意顺序），返回新的拼接形式。"""
+        """Take steps idx (any order), returning a new concatenated form."""
         def positions(offsets):
             starts = offsets[idx]
             lengths = offsets[idx + 1] - starts
@@ -250,17 +250,17 @@ class Ragged:
                       self.cand_feats[candidates], cand_off, self.modes()[idx])
 
 
-CORE_BUCKETS = (12, 24, 48)     # 注意力分组的核心数上界；最后一组不设上界
-MIN_GROUPED = 256               # 小批（采集进程推理）不分组：多几次小算子调用反而更慢
+CORE_BUCKETS = (12, 24, 48)     # core-count upper bounds of attention groups; the last group is unbounded
+MIN_GROUPED = 256               # small batches (actor inference) are not grouped: extra small kernel calls would be slower
 
 
 def _pad_header(h: np.ndarray) -> np.ndarray:
-    """旧采集端送来的头部较短（版本 13 及以前 18 列，版本 14 为 24 列）：补 0 到 HEADER_INTS，新加的本幕遭遇历史、Boss 场数按没有算。"""
+    """Old actors send shorter headers (18 columns up to format 13, 24 in format 14): pad with 0 to HEADER_INTS; new act encounter history and Boss counts treated as absent."""
     return h if h.shape[1] >= HEADER_INTS else np.pad(h, ((0, 0), (0, HEADER_INTS - h.shape[1])))
 
 
 def _add_boss_refs(r: Ragged) -> Ragged:
-    """局外帧末尾补本幕 Boss 记录（第二个 Boss 有就再补一条）：放在本步记录的最后，其余记录在本步内的下标不变，候选与所属记录的引用照常有效。"""
+    """Append act-Boss records at the end of out-of-combat frames (another for the second Boss if any): placed last in the step so other records keep their in-step indices and references stay valid."""
     N = len(r)
     mac = macro_rows(r.header, r.modes())
     ids = r.header[:, 16:18].astype(np.int64) * mac[:, None]
@@ -284,7 +284,7 @@ def _add_boss_refs(r: Ragged) -> Ragged:
 
 
 def collate_ragged(r: Ragged, attend: bool | None = None) -> Batch:
-    """全向量化的组批（无逐条 Python 循环）。attend：局外帧扩展注意力（决策记录 262），None 时用 ATTEND（建网时按配置设好）。"""
+    """Fully vectorized collation (no per-item Python loop). attend: extended out-of-combat attention (decision record 262); None uses ATTEND (set from config when building the network)."""
     if r.header.shape[1] < HEADER_INTS:
         r = dataclasses.replace(r, header=_pad_header(r.header))
     attend = ATTEND if attend is None else attend
@@ -296,41 +296,41 @@ def collate_ragged(r: Ragged, attend: bool | None = None) -> Batch:
     step_t = np.repeat(np.arange(N), n_tok); loc_t = np.arange(S) - r.tok_off[step_t]
     role = token_role(r.tok_ints[:, 0], r.tok_ints[:, 2])
     is_core = role == -1
-    if attend:      # 局外帧：牌组、已有遗物、出怪池、买不起的商品（能力类、特征 17 为 1）、补上的 Boss 记录也进注意力，原来的去处照旧
+    if attend:      # out-of-combat frames: deck, owned relics, encounter pool, unaffordable items (power-kind, feature 17 = 1) and synthesized Boss records also enter attention, original routes kept
         k, z = r.tok_ints[:, 0], r.tok_ints[:, 2]
         is_core = is_core | (macro_rows(r.header, r.modes())[step_t] & (((k == TokenKind.CARD) & (z == Zone.DECK)) | ((k == TokenKind.RELIC) & (z == Zone.ALLY))
                                                                         | (k == TokenKind.ENCOUNTER_POOL) | ((k == TokenKind.POWER) & (r.tok_feats[:, 17] > 0))
                                                                         | (k == BOSS_REF)))
-        # 被候选直接引用的记录都进注意力（战斗里从弃牌堆、抽牌堆、消耗堆选牌时，候选原来只能用牌自身的嵌入、没有上下文）
+        # every record directly referenced by a candidate enters attention (when picking from discard/draw/exhaust in combat, candidates previously had only the card's own embedding, no context)
         sc = np.repeat(np.arange(N), np.diff(r.cand_off))
         for col in (1, 2):
             a = r.cand_ints[:, col].astype(np.int64); ok = (a >= 0) & (a < np.diff(r.tok_off)[sc])
             is_core[r.tok_off[sc[ok]] + a[ok]] = True
     core_cum = np.cumsum(is_core)
-    core_before = np.concatenate([[0], core_cum])[r.tok_off[:-1]]          # 每步之前的核心累计数
+    core_before = np.concatenate([[0], core_cum])[r.tok_off[:-1]]          # cumulative core count before each step
     core_rank = core_cum - 1 - core_before[step_t]
     n_core = np.bincount(step_t[is_core], minlength=N) if S else np.zeros(N, np.int64)
     K = max(1, int(n_core.max(initial=0)))
     core_idx = np.zeros((N, K), np.int64); core_mask = np.zeros((N, K), bool)
     core_idx[step_t[is_core], core_rank[is_core]] = np.flatnonzero(is_core); core_mask[step_t[is_core], core_rank[is_core]] = True
-    # 能力 → 所属生物（owner 是本步内下标）
+    # powers -> owning creature (owner is an in-step index)
     owner = r.tok_ints[:, 3].astype(np.int64)
     pw = np.flatnonzero((role == -2) & (owner >= 0) & (owner < n_tok[step_t]))
     pw_dst = r.tok_off[step_t[pw]] + owner[pw]
     mv = np.flatnonzero((role == -3) & (owner >= 0) & (owner < n_tok[step_t]))
     mv_dst = r.tok_off[step_t[mv]] + owner[mv]
-    # 汇总槽
+    # pooling slots
     pool_tok = np.flatnonzero(role >= 0)
     pool_dst = step_t[pool_tok] * N_POOLS + role[pool_tok]
     pool_cnt = np.bincount(pool_dst, minlength=N * N_POOLS).reshape(N, N_POOLS).astype(np.float32)
-    # 候选与引用：核心记录引用其上下文表示（位置 = 整批下标），其余引用记录自身嵌入（位置 S + 整批下标）
+    # candidates and references: core records reference their context repr (position = batch index), others their own embedding (position S + batch index)
     glob = np.where(is_core, np.arange(S), S + np.arange(S))
     step_c = np.repeat(np.arange(N), n_cand); loc_c = np.arange(len(step_c)) - r.cand_off[step_c]
     def ref(col):
         a = r.cand_ints[:, col].astype(np.int64)
         g = np.clip(r.tok_off[step_c] + a, 0, max(S - 1, 0))
         return np.where(a >= 0, glob[g] if S else -1, -1)
-    # 价值网络的特权汇总：抽牌堆按真实位置加权
+    # privileged pooling for the value network: draw pile weighted by true position
     draw = np.flatnonzero(role == 0)
     draw_w = np.exp(-4.0 * r.tok_priv[draw, 0]).astype(np.float32)
     draw_wsum = np.maximum(np.bincount(step_t[draw], weights=draw_w, minlength=N), 1e-6).astype(np.float32)
@@ -346,7 +346,7 @@ def collate_ragged(r: Ragged, attend: bool | None = None) -> Batch:
     fut_n = np.bincount(step_t[fut], minlength=N)
     orc = np.flatnonzero(role == -6)
     orc_n = np.bincount(step_t[orc], minlength=N)
-    otf = r.tok_feats[orc]      # 原值（未压缩）：0 类别、1 先后、2 子类
+    otf = r.tok_feats[orc]      # raw (uncompressed): 0 category, 1 order, 2 subtype
     return Batch(r.tok_ints.astype(np.int64), squash(r.tok_feats).astype(np.float32), pw, pw_dst, mv, mv_dst, pool_tok, pool_dst, pool_cnt,
                  core_idx, core_mask, r.cand_ints.astype(np.int64), squash(r.cand_feats).astype(np.float32), step_c, loc_c,
                  ref(1), ref(2), n_cand > 0, draw, step_t[draw], draw_w, draw_wsum,
@@ -374,8 +374,8 @@ def collate_ragged(r: Ragged, attend: bool | None = None) -> Batch:
 
 
 def _draw_feats(r: Ragged, step_t: np.ndarray, glob_tok: np.ndarray) -> np.ndarray:
-    """版本 16 的有效抽牌（决策记录 204）：[出牌途中能否抽牌, 手牌空位 / 10]，战斗外为 [1, 0]。
-    版本 15 及以前的帧（实机桥接换新引擎之前、队列里的旧轨迹）没有这两项，按能抽牌、空位 = 10 − 手牌张数算，不当成禁止抽牌。"""
+    """Format 16 effective draw (decision record 204): [can draw mid-play, free hand slots / 10], [1, 0] out of combat.
+    Frames of format 15 and earlier (from before the live bridge's engine update, or old queued trajectories) lack these; assume drawable and slots = 10 - hand size, not "draw forbidden"."""
     h = r.header[step_t[glob_tok]]
     old = h[:, 0] < 16
     hand = (r.tok_ints[:, 0] == TokenKind.CARD) & (r.tok_ints[:, 2] == Zone.HAND)
@@ -386,28 +386,28 @@ def _draw_feats(r: Ragged, step_t: np.ndarray, glob_tok: np.ndarray) -> np.ndarr
 
 
 def _shop_feats(r: Ragged, step_t: np.ndarray, glob_tok: np.ndarray) -> np.ndarray:
-    """版本 17 的商店删牌（第十五份外部评审，决策记录 209）：[已删次数 / 5, 下一次删牌价格 / 300]；版本 16 及以前的帧没有，为 0（走清零的映射）。"""
+    """Format 17 shop removal (fifteenth external review, decision record 209): [removals so far / 5, next removal price / 300]; 0 for format 16 and earlier (goes through the zero-init projection)."""
     h = r.header[step_t[glob_tok]]
     new = (h[:, 0] >= 17)[:, None]
     return np.where(new, h[:, 28:30].astype(np.float32) / np.array([5.0, 300.0], np.float32), 0.0).astype(np.float32)
 
 
 def _v18_feats(r: Ragged, step_t: np.ndarray, glob_tok: np.ndarray) -> np.ndarray:
-    """版本 18（决策记录 210）：[还没领的卡牌奖励个数 / 3, 下回合名义抽牌张数 / 10]；版本 17 及以前的帧没有，为 0（走清零的映射）。"""
+    """Format 18 (decision record 210): [unclaimed card rewards / 3, nominal next-turn draw / 10]; 0 for format 17 and earlier (zero-init projection)."""
     h = r.header[step_t[glob_tok]]
     new = (h[:, 0] >= 18)[:, None]
     return np.where(new, h[:, 30:32].astype(np.float32) / np.array([3.0, 10.0], np.float32), 0.0).astype(np.float32)
 
 
 def _v19_feats(r: Ragged, step_t: np.ndarray, glob_tok: np.ndarray) -> np.ndarray:
-    """版本 19（决策记录 227）：[留到下回合的手牌张数 / 10, 下回合实际能进手的张数 / 10]；版本 18 及以前的帧没有，为 0（走清零的映射）。"""
+    """Format 19 (decision record 227): [hand cards retained to next turn / 10, cards actually entering hand next turn / 10]; 0 for format 18 and earlier (zero-init projection)."""
     h = r.header[step_t[glob_tok]]
     new = (h[:, 0] >= 19)[:, None]
     return np.where(new, h[:, 32:34].astype(np.float32) / 10.0, 0.0).astype(np.float32)
 
 
 def macro_rows(header: np.ndarray, modes: np.ndarray) -> np.ndarray:
-    """整局里战斗之外的决策：不在战斗中，且不是战斗、结束、卡住这几类（与 actor.is_macro 一致）。"""
+    """Out-of-combat decisions in a full run: not in combat and not of the combat, end or stuck types (consistent with actor.is_macro)."""
     return (modes == 1) & (header[:, 11] == 0) & ~np.isin(header[:, 1], [DecisionKind.COMBAT, DecisionKind.GAME_OVER, DecisionKind.STUCK])
 
 

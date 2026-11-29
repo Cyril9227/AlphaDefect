@@ -1,14 +1,14 @@
-"""搜索标签的 KL 辅助损失（2026-11-17，训练中用搜索的试点）。
+"""KL auxiliary loss on search labels (2026-11-17, pilot of using search during training).
 
-用户：“开始试点，两台机器还是给你，充分利用”（试点 = 搜索结果当辅助训练目标：采集照常由当前策略出手、PPO 不变，
-另对搜索过的局面加一项 KL(搜索改进后的分布 ‖ 当前策略)，reports/整夜搜索探究总结.md 第六节、对话里的方案 A）。
+Pilot: search results as an auxiliary training target. Collection is still played by the current policy and PPO is unchanged;
+searched states get an extra KL(search-improved distribution ‖ current policy) term (see section 6 of reports/整夜搜索探究总结.md, plan A).
 
-标签由 tools/future/search_stream.py（内部调 run_search.py --labels）产出：整局模式、局外贪心，Boss 与精英战里首选概率 < 0.9 的决策做 32 次模拟的树搜索，
-每个搜过的根写一行 {"v": 产标签的网络版本, "frame": 根帧原始字节（base64）, "tgt": 改进后的分布（候选数长）, ...}。
-改进后的分布与搜索的最终选法同一个算子（tree_distill.py）：访问数 ≥ 4 的候选按语义键分组，组 k 的质量 ∝ P_k · exp(Q_k / λ)（λ 0.06），总质量不变，组内按原概率分。
+Labels come from tools/future/search_stream.py (which calls run_search.py --labels): full-run mode, greedy out of combat; Boss and elite decisions with top prob < 0.9 get a 32-simulation tree search,
+and each searched root writes one line {"v": network version that produced it, "frame": raw root frame bytes (base64), "tgt": improved distribution (length = #candidates), ...}.
+The improved distribution uses the same operator as the search's final choice (tree_distill.py): candidates with >= 4 visits are grouped by semantic key, group k gets mass ∝ P_k · exp(Q_k / λ) (λ 0.06), total mass unchanged, split within a group by prior prob.
 
-本模块：一个线程每隔几秒扫 label_dir 下所有 labels_*.jsonl 的新行放进缓冲（最多 buffer 个，旧的挤掉）；另一个线程随机取 batch 个（max_age > 0 时只取
-最近 max_age 版网络产的），解析、组批（与学习端的小批同一套 collate_ragged / packed_meta），放进队列。学习端每个小批非阻塞地取一批，取不到就这个小批不加。
+This module: one thread scans new lines of all labels_*.jsonl under label_dir every few seconds into a buffer (at most buffer entries, oldest evicted); another samples batch entries (only from
+the latest max_age network versions when max_age > 0), parses and collates them (same collate_ragged / packed_meta as learner minibatches) onto a queue. The learner fetches one batch per minibatch without blocking and skips the term if none is ready.
 """
 from __future__ import annotations
 
@@ -38,14 +38,14 @@ class SearchKL:
         self.buf: deque = deque(maxlen=buffer)
         self.lock = threading.Lock()
         self.offsets: dict[str, int] = {}
-        self.version = 0            # 学习端当前版本（max_age 过滤用），学习端每版更新
+        self.version = 0            # learner's current version (for max_age filtering), updated each version
         self.rng = random.Random(seed)
         self.q: queue.Queue = queue.Queue(maxsize=4)
         self.stat = {"read": 0, "bad": 0, "batches": 0, "empty": 0, "err": ""}
         threading.Thread(target=self._scan_loop, daemon=True, name="search_kl_scan").start()
         threading.Thread(target=self._produce_loop, daemon=True, name="search_kl_batch").start()
 
-    # ------------------------------------------------------------------ 读标签
+    # ------------------------------------------------------------------ Reading labels
     def _scan_once(self) -> None:
         files = sorted(glob.glob(os.path.join(self.dir, "**", "labels_*.jsonl"), recursive=True), key=lambda f: os.path.getmtime(f))
         for f in files:
@@ -81,11 +81,11 @@ class SearchKL:
             try:
                 if self.dir and os.path.isdir(self.dir):
                     self._scan_once()
-            except Exception as e:      # 不让读标签的异常打断训练
-                self.stat["err"] = f"读标签：{e}"[:200]
+            except Exception as e:      # never let label-reading errors interrupt training
+                self.stat["err"] = f"reading labels: {e}"[:200]
             time.sleep(10.0)
 
-    # ------------------------------------------------------------------ 组批
+    # ------------------------------------------------------------------ Batching
     def _sample(self):
         with self.lock:
             n = len(self.buf)
@@ -123,11 +123,11 @@ class SearchKL:
                 dc = {k: (cpu(v) if isinstance(v, np.ndarray) else [(cpu(i), kg) for i, kg in v] if k == "groups" else v) for k, v in d.items()}
                 self.q.put((dc, cpu(tgt), float(ages.mean())))
             except Exception as e:
-                self.stat["err"] = f"组批：{e}"[:200]
+                self.stat["err"] = f"batching: {e}"[:200]
                 time.sleep(5.0)
 
     def next_batch(self):
-        """非阻塞：有现成的一批就拷到显卡返回 (批, 目标分布, 平均标签年龄)，没有返回 None。"""
+        """Non-blocking: if a batch is ready, copy it to GPU and return (batch, target distribution, mean label age); otherwise None."""
         try:
             dc, tgt, age = self.q.get_nowait()
         except queue.Empty:
@@ -145,7 +145,7 @@ class SearchKL:
 
 
 def kl_loss(logits: torch.Tensor, tgt: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """KL(tgt ‖ softmax(logits))，按行平均；另返回首选与目标首选一致的比例。logits 里非法候选为 -inf，tgt 在那里为 0。"""
+    """KL(tgt ‖ softmax(logits)), averaged over rows; also returns the fraction where the top choice matches the target's. Illegal candidates are -inf in logits and 0 in tgt."""
     a = logits.shape[1]
     t = tgt[:, :a] if tgt.shape[1] >= a else torch.nn.functional.pad(tgt, (0, a - tgt.shape[1]))
     lp = torch.log_softmax(logits.float(), -1)

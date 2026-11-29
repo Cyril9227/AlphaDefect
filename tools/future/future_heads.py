@@ -1,9 +1,9 @@
-"""未来推演方案初测的公共部分：从冻结的策略网络取候选表示，以及接到候选打分上的小残差头（2026-11-16）。
+"""Shared parts of the first future-rollout trials: candidate representations from the frozen policy network, and a small residual head on the candidate scores.
 
-候选表示 z = 候选头 cand_mlp 的输入 [ha, hb, act, g]（4d = 1,024 维，见 model.py forward_all），报告第 6.3 节的接法：
-新头读公开的 g 与候选引用，不读价值一侧的特权通路。残差头最后一层清零，接上时原 logits 不变。
+Candidate representation z = input of the candidate head cand_mlp, [ha, hb, act, g] (4d = 1,024 dims, see model.py forward_all), wired as in section 6.3 of the report:
+the new head reads the public g and the candidate references, not the privileged value-side path. The residual head's last layer is zeroed, so attaching it leaves the logits unchanged.
 
-只处理战斗内的候选（cand_mlp；局外的 cand_mlp_m 不动）：第三幕双 Boss 题里的决策都是战斗决策。
+Only in-combat candidates are handled (cand_mlp; the out-of-combat cand_mlp_m is untouched): every decision in the act 3 double-boss exam is a combat decision.
 """
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import torch.nn as nn
 
 
 class ResidualHead(nn.Module):
-    """z → 残差 logit；kind=pred 时输出 m 维未来读数，残差 = alpha · 读数[0]（第 0 维是与推演得分同一尺度的估值）。"""
+    """z -> residual logit; with kind=pred it outputs m future readouts and residual = alpha * readout[0] (dim 0 is a value estimate on the same scale as the rollout score)."""
 
     def __init__(self, d_in: int = 1024, hidden: int = 128, out: int = 1, kind: str = "residual", alpha: float = 1.0, zero: bool = True):
         super().__init__()
@@ -43,7 +43,7 @@ class ResidualHead(nn.Module):
 
 
 def attach_residual(net, path: str, device, scale: float = 1.0):
-    """把残差头挂到 net.cand_mlp 的输出上（前向钩子），之后 net 的战斗候选打分 = 原打分 + scale × 残差。返回头（钩子句柄在 head._hook）。"""
+    """Attach the residual head to the output of net.cand_mlp (forward hook); afterwards net's combat candidate score = original score + scale * residual. Returns the head (hook handle in head._hook)."""
     head = ResidualHead.load(path, device)
 
     def hook(mod, inp, out):
@@ -54,7 +54,7 @@ def attach_residual(net, path: str, device, scale: float = 1.0):
 
 
 class Capture:
-    """前向时记下战斗候选的 z（cand_mlp 的输入）。要求一批里全是战斗决策（宏观决策的候选走 cand_mlp_m，不在这里）。"""
+    """Record the combat candidates' z (the cand_mlp input) during forward. The whole batch must be combat decisions (macro decisions use cand_mlp_m, not seen here)."""
 
     def __init__(self, net):
         self.z = None
@@ -69,8 +69,8 @@ class Capture:
 
 @torch.no_grad()
 def extract(net, frames, device, mode: int = 0, chunk: int = 256):
-    """frames: Obs 列表（全为战斗内决策）。返回 [(z: float16[n_i, 1024], logits: float32[n_i]), …] 与价值 float32[N]。
-    逐块前向；核对钩子取到的行数与各帧候选数之和一致（顺序同 Ragged：按帧、帧内按候选）。"""
+    """frames: list of Obs (all in-combat decisions). Returns [(z: float16[n_i, 1024], logits: float32[n_i]), ...] and values float32[N].
+    Runs forward in chunks; checks that the rows captured by the hook equal the total candidate count (order as Ragged: by frame, then by candidate)."""
     from sts2rl.features import Ragged, collate_ragged
     import sim_pimc as X
     cap = Capture(net)
@@ -83,7 +83,7 @@ def extract(net, frames, device, mode: int = 0, chunk: int = 256):
             z = cap.z
             ns = [int(o.num_actions) for o in fs]
             if z.shape[0] != sum(ns):
-                raise RuntimeError(f"钩子取到 {z.shape[0]} 行，候选共 {sum(ns)} 个（批里有局外决策？）")
+                raise RuntimeError(f"hook captured {z.shape[0]} rows but there are {sum(ns)} candidates (out-of-combat decisions in the batch?)")
             zz = z.half().cpu().numpy()
             lg = logits.float().cpu().numpy()
             s = 0

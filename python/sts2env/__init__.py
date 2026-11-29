@@ -1,6 +1,6 @@
-"""杀戮尖塔2 无头引擎的 Python 接口。
+"""Python interface to the headless Slay the Spire 2 engine.
 
-Sts2Env：单个引擎进程；VecEnv：多个进程并行。观测格式见仓库根目录的 观测格式.md。
+Sts2Env: one engine process; VecEnv: several processes in parallel. Observation format: 观测格式.md at the repo root.
 """
 from .protocol import Obs, DecisionKind, ActionKind, TokenKind, Zone
 from .env import Sts2Env, VecEnv, EngineError

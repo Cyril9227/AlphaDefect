@@ -1,18 +1,18 @@
-"""固定种子评测进程：每隔 eval_every_s 秒（0 为上一轮结束就开始下一轮）载入当前权重，用贪心策略打一组固定种子的
-A10 Defect 整局，外加一组固定的战斗课程（进度 0.5），结果追加到 run_dir/eval.jsonl。评测不参与训练，只用于看板和比较。
-评测进行中把进度写到 run_dir/eval_progress.json，供看板显示。
+"""Fixed-seed evaluation process: every eval_every_s seconds (0 = start the next round as soon as one ends) load the current weights and play, greedily, a set of fixed-seed
+A10 Defect full runs plus a fixed set of curriculum fights (progress 0.5); results are appended to run_dir/eval.jsonl. Evaluation does not affect training; it is for the dashboard and comparisons.
+Progress is written to run_dir/eval_progress.json during evaluation for the dashboard.
 
-评测只用训练闲置的资源：推理在 CPU 上做（不碰显卡），本进程及其引擎以 SCHED_IDLE 调度，训练需要 CPU 时评测自动让路。
-CPU 推理单线程较慢，所以开 eval_workers 个工作进程并行（线程会被 GIL 卡住），每个进程管 eval_envs 个引擎；
-工作进程继承空闲调度，常驻复用，只在权重版本变化时重新载入（从本进程写出的快照载入，保证一轮评测用同一个版本）。
-SCHED_IDLE 只保证不抢时间片；这台机器 36 个线程只有 18 个物理核，评测占满超线程仍会拖慢训练，
-所以再用 cgroup 把评测（含工作进程和引擎）限制在 eval_cpu_cores 个核以内。
+Evaluation only uses idle resources: inference on CPU (no GPU), and this process and its engines run under SCHED_IDLE, so evaluation yields when training needs CPU.
+Single-threaded CPU inference is slow, so eval_workers worker processes run in parallel (threads would be GIL-bound), each managing eval_envs engines;
+workers inherit idle scheduling, stay resident, and reload only when the weight version changes (from a snapshot written by this process, so one round uses one version).
+SCHED_IDLE only avoids stealing time slices; this machine has 36 threads on 18 physical cores, and saturating hyperthreads would still slow training,
+so a cgroup also limits evaluation (workers and engines included) to eval_cpu_cores cores.
 
-一轮的全部对局（整局在前、战斗在后）放进一个共享队列，哪个引擎空了就取下一局：
-不会出现某个进程还在打长局、其余进程干等的情况，整局和战斗之间也没有关卡。
+All games of a round (full runs first, then fights) go into one shared queue and any idle engine takes the next:
+no process sits idle while another finishes a long run, and there is no barrier between runs and fights.
 
-每轮评测的整局平均层数进入前 best_keep 名时，把这一版权重（只有网络参数，没有优化器状态）留到 run_dir/best/，
-索引在 best/index.json：训练跑偏时可以从评测最好的版本重新开始，不必只能用跑偏期间的定时备份。"""
+When a round's mean full-run floor ranks in the top best_keep, this version's weights (network params only, no optimizer state) are kept in run_dir/best/,
+indexed in best/index.json: if training goes astray it can restart from the best-evaluated version rather than only periodic backups taken during the bad stretch."""
 from __future__ import annotations
 
 import contextlib
@@ -47,7 +47,7 @@ from .model import PolicyValueNet
 
 
 def run_evaluator(cfg, weights_path: str, run_dir: str, stop_event) -> None:
-    # 报错文件只代表当前这次运行：启动时删掉上次留下的，看板据此判断评测是否正在出错（2026-10-26 评测停摆一小时没人发现后加）
+    # The error file covers only the current run: delete leftovers at startup so the dashboard can tell whether evaluation is currently failing
     try:
         (Path(run_dir) / "eval_error.txt").unlink()
     except OSError:
@@ -59,7 +59,7 @@ def run_evaluator(cfg, weights_path: str, run_dir: str, stop_event) -> None:
 
 
 def _cpu_cap(cores: float) -> str:
-    """把本进程（及之后启动的子进程）放进限额 cgroup：最多用 cores 个核。成功返回空串，否则返回原因。"""
+    """Put this process (and children started later) into a capped cgroup using at most cores cores. Returns an empty string on success, otherwise the reason."""
     root = Path("/sys/fs/cgroup")
     try:
         ctl = root / "cgroup.subtree_control"
@@ -75,8 +75,8 @@ def _cpu_cap(cores: float) -> str:
 
 
 def _idle_priority(nice: int | None = None) -> None:
-    """本进程（及之后启动的引擎子进程）只在 CPU 空闲时运行；给了 nice 时改为普通调度、降这么多优先级
-    （评测放在协同采集机上时用，那台 CPU 一直被采集占满，空闲调度会排不上，决策记录 198）。"""
+    """Run this process (and engine children started later) only when the CPU is idle; with nice given, use normal scheduling lowered by that much
+    (for evaluation on the co-collector machine, whose CPU is always saturated by collection so idle scheduling would never run; decision record 198)."""
     if not hasattr(os, "nice"):
         return
     if nice is not None:
@@ -89,7 +89,7 @@ def _idle_priority(nice: int | None = None) -> None:
 
 
 class _Alive:
-    """对局循环的停止条件：收到停止信号，或父进程已经不在。"""
+    """Stop condition for the game loop: stop signal received, or the parent process is gone."""
     def __init__(self, stop_event, parent: int):
         self.stop_event, self.parent = stop_event, parent
 
@@ -97,13 +97,13 @@ class _Alive:
         return self.stop_event.is_set() or os.getppid() != self.parent
 
 
-# ---------------------------------------------------------------- 工作进程
+# ---------------------------------------------------------------- Worker processes
 
 _W: dict = {}
 
 
 def _watch_parent(parent: int) -> None:
-    """评测进程不在了就立即退出（否则空闲的工作进程会一直等任务，成为孤儿）。"""
+    """Exit immediately if the evaluation process is gone (otherwise idle workers would wait for tasks forever as orphans)."""
     while True:
         time.sleep(2)
         if os.getppid() != parent:
@@ -115,7 +115,7 @@ def _worker_init(model_cfg, tasks, counters, stop_event, caps, loop_log, device:
     threading.Thread(target=_watch_parent, args=(os.getppid(),), daemon=True).start()
     dev = torch.device(device if device != "cuda" or torch.cuda.is_available() else "cpu")
     if dev.type == "cuda":
-        # 评测用显卡推理时关掉 TF32，与 CPU 推理的结果尽量一致（贪心取最大，接近平手的决策才可能翻转）
+        # Disable TF32 when evaluating with GPU inference, to match CPU inference as closely as possible (greedy argmax only flips near-ties)
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
     _W.update(net=PolicyValueNet(model_cfg).eval().to(dev), device=dev, version=None, tasks=tasks, counters=counters,
@@ -123,7 +123,7 @@ def _worker_init(model_cfg, tasks, counters, stop_event, caps, loop_log, device:
 
 
 def _worker_drain(snapshot: str, version: int, envs: int) -> list[dict]:
-    """从共享队列取对局打，直到队列取空。"""
+    """Take games from the shared queue and play them until the queue is empty."""
     if _W["version"] != version:
         _W["net"].load_state_dict(torch.load(snapshot, map_location="cpu"))
         _W["version"] = version
@@ -142,7 +142,7 @@ def _worker_drain(snapshot: str, version: int, envs: int) -> list[dict]:
                 policy={"merge": True} if _W.get("merge") else None, time_cap=_W["caps"].get("_time", 600.0))
 
 
-# ---------------------------------------------------------------- 评测主循环
+# ---------------------------------------------------------------- Main evaluation loop
 
 def _loop(cfg, weights_path: str, run_dir: Path, stop_event) -> None:
     _idle_priority(cfg.eval_nice)
@@ -156,9 +156,9 @@ def _loop(cfg, weights_path: str, run_dir: Path, stop_event) -> None:
     ctx = mp.get_context("spawn")
     tasks = ctx.Queue()
     counters = {"run": ctx.Value("i", 0), "combat": ctx.Value("i", 0), "exam": ctx.Value("i", 0)}
-    caps = {"run": cfg.max_steps_run, "combat": cfg.max_steps_combat, "exam": cfg.max_steps_combat,   # 考卷也是单场战斗
-            "_time": cfg.eval_time_cap,     # 单局时长上限（play 的 time_cap）
-            "fight": cfg.max_steps_fight}   # 整局里单场战斗的步数上限（None 不限；亡灵契约师决策记录第 10 条）
+    caps = {"run": cfg.max_steps_run, "combat": cfg.max_steps_combat, "exam": cfg.max_steps_combat,   # the exam is also single fights
+            "_time": cfg.eval_time_cap,     # per-game wall-time cap (play's time_cap)
+            "fight": cfg.max_steps_fight}   # step cap for a single fight within a full run (None = unlimited; Necrobinder decision record 10)
     pool = ProcessPoolExecutor(cfg.eval_workers, mp_context=ctx, initializer=_worker_init,
                                initargs=(cfg.model, tasks, counters, stop_event, caps, str(run_dir / "eval_loops.txt"), cfg.eval_device,
                                          str(run_dir / "eval_replays") if cfg.eval_replay_all else None, cfg.eval_merge_equiv))
@@ -175,37 +175,37 @@ def _loop(cfg, weights_path: str, run_dir: Path, stop_event) -> None:
 def _eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, counters) -> None:
     version = -1
     last = 0.0
-    cur = CombatCurriculum(Catalog(), CurriculumConfig.for_character(cfg.character), seed=4242)        # 只建一次：每次新建会让 128 场都是同一场
+    cur = CombatCurriculum(Catalog(), CurriculumConfig.for_character(cfg.character), seed=4242)        # build once: rebuilding each time would make all 128 fights identical
     combat_specs = [cur.sample(0.5) for _ in range(cfg.eval_combats)]
     eval_seeds = list(cfg.eval_seeds) if cfg.eval_seeds else [f"EVAL{k:03d}" for k in range(cfg.eval_runs)]
-    done_versions = {r.get("version") for r in _read_jsonl(run_dir / "eval.jsonl")}   # 续训后不重复评测同一版本
-    # 固定考卷（tools/exam_build.py 生成 exam.json，2026-10-26 起）：每 exam_every 版用贪心把冻结的 Boss 局面各打一遍，结果写 exam.jsonl
+    done_versions = {r.get("version") for r in _read_jsonl(run_dir / "eval.jsonl")}   # do not re-evaluate the same version after resuming
+    # Fixed exam (exam.json generated by tools/exam_build.py, since 2026-10-26): every exam_every versions, play each frozen Boss position greedily once, results in exam.jsonl
     exam = (_read_json(run_dir / "exam.json") or {}).get("items") or []
     last_exam = max((r.get("version", -10**9) for r in _read_jsonl(run_dir / "exam.jsonl")), default=-10**9)
     while not alive.is_set():
         if time.time() - last < cfg.eval_every_s:
             time.sleep(2)
             continue
-        # 运行目录里有 PAUSE 时不开新一轮（千种子复测在同一台机器上跑时由 retest.sh 放上、测完删掉，两者不互相拖慢，决策记录 199）
+        # Do not start a new round while run_dir has a PAUSE file (placed by retest.sh during 1000-seed re-tests on the same machine so they don't slow each other; decision record 199)
         if (run_dir / "PAUSE").exists():
             time.sleep(5)
             continue
         v, _, _ = load_weights(net, weights_path, version, use_ema=cfg.eval_use_ema)
-        if v < 0 or v in done_versions:     # 还没有权重，或在等新版本
+        if v < 0 or v in done_versions:     # no weights yet, or waiting for a new version
             time.sleep(2)
             continue
         version = v
         done_versions.add(v)
-        torch.save(net.state_dict(), snapshot)       # 工作进程从快照载入，一轮评测里所有对局用同一个版本
+        torch.save(net.state_dict(), snapshot)       # workers load from the snapshot, so all games in a round use the same version
         last = time.time()
         status = _read_json(run_dir / "status.json")
         prog = Progress(run_dir / "eval_progress.json", {"version": v, "start": last, "runs": cfg.eval_runs, "combats": len(combat_specs)})
         for c in counters.values():
             with c.get_lock():
                 c.value = 0
-        # 金币由策略自己领（决策记录 160）：过渡期内评测照旧自动领，曲线前后可比；过渡结束（版本 ≥ start + span）后改为由策略领
+        # Gold is claimed by the policy (decision record 160): during the transition eval still auto-claims so curves stay comparable; after it (version >= start + span) the policy claims
         manual_gold = cfg.manual_gold_start is not None and v >= cfg.manual_gold_start + cfg.manual_gold_span
-        lc = cfg.cut_flags(evaluating=True)     # 局面重复截断、跨回合无进展判输（判输线用 eval_stall_turns）
+        lc = cfg.cut_flags(evaluating=True)     # repeated-state truncation, loss on no progress across turns (threshold eval_stall_turns)
         for k, seed in enumerate(eval_seeds):
             tasks.put(({"mode": "run", "character": cfg.character, "ascension": 10, "seed": seed, "snapshots": True, "tag": k,
                        "route_summary": cfg.route_summary, **({"auto_gold": False} if manual_gold else {}), **lc}, MODE_RUN, "run"))
@@ -225,7 +225,7 @@ def _eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, co
         if alive.is_set():
             break
         results = [r for f in futs for r in f.result()]
-        if do_exam:   # 考卷结果：按题目顺序的 0/1 串，便于不同版本按题配对
+        if do_exam:   # exam result: 0/1 string in problem order, so versions can be paired per problem
             res = ["-"] * len(exam)
             for r in results:
                 if r["kind"] == "exam" and r.get("tag") is not None:
@@ -234,7 +234,7 @@ def _eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, co
                                    sum(1 for k, it in enumerate(exam) if it["act"] == a and res[k] in "01")] for a in (1, 2)}
             with open(run_dir / "exam.jsonl", "a", encoding="utf-8") as f:
                 f.write(json.dumps({"time": time.time(), "version": v, **agg, "res": "".join(res)}) + "\n")
-        # 标定记录（2026-10-26）：整局里每场 Boss 战、精英战开打时的状态与输赢，一行一场写到 calib.jsonl（看板不读，离线拟合各资源的边际价值）
+        # Calibration records (2026-10-26): state and outcome at the start of every Boss and elite fight in full runs, one line per fight in calib.jsonl (not read by the dashboard; for offline fitting of resource marginal values)
         try:
             with open(run_dir / "calib.jsonl", "a", encoding="utf-8") if cfg.calib_log else contextlib.nullcontext() as f:
                 for r in (x for x in results if x["kind"] == "run" and cfg.calib_log):
@@ -253,7 +253,7 @@ def _eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, co
             print(f"Could not write calibration record: {e}", flush=True)
         runs = [r for r in results if r["kind"] == "run"]
         combats = [r for r in results if r["kind"] == "combat"]
-        try:        # 主动跳过遗物的现场，每次一行（2026-10-28 起，决策记录 159）
+        try:        # context of deliberately skipped relics, one line each (since 2026-10-28, decision record 159)
             with open(run_dir / "relic_skip.jsonl", "a", encoding="utf-8") as f:
                 for r in runs:
                     for d in r.get("relic_skips") or []:
@@ -273,27 +273,27 @@ def _eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, co
             "reach_act3": float(np.mean([r["act"] >= 2 or r["win"] for r in runs])) if runs else 0.0,
             "floors": floors,
             "pos": [run_pos(r) for r in runs],
-            # 逐种子的输赢（第 k 个字符为种子表里第 k 个种子这一局：1 赢、0 输、- 没打完），不同版本可以按种子配对（决策记录 198）
+            # Per-seed outcome (char k is the game for the k-th seed in the seed table: 1 win, 0 loss, - unfinished), so versions can be paired by seed (decision record 198)
             "res": "".join("1" if by_seed[k]["win"] else "0" if k in by_seed else "-" for k in range(len(eval_seeds))) if by_seed else None,
             "seed_set": _seed_set(cfg, eval_seeds),
-            # 2026-10-29 局数 192 → 384：多出来的 EVAL192–383 以前没测过、更难，前 192 个种子另记一份，与以前的评测前后可比
+            # 2026-10-29 games 192 -> 384: the added EVAL192-383 were never tested before and are harder; the first 192 seeds are recorded separately for comparability with earlier evals
             **({"first192": {"runs": len(f192), "win_rate": float(np.mean([r["win"] for r in f192])), "floor_mean": float(np.mean([r["floor"] for r in f192])),
                              "reach_act2": float(np.mean([r["act"] >= 1 or r["win"] for r in f192])),
                              "reach_act3": float(np.mean([r["act"] >= 2 or r["win"] for r in f192]))}} if len(by_seed) > 192 and f192 and not cfg.eval_seeds else {}),
             "combat_win_rate": float(np.mean([c["win"] for c in combats])) if combats else None,
             "combat_hp_delta": float(np.mean([c["hp_delta"] for c in combats])) if combats else None,
-            "combat_eval": 2 if combats else 0,     # 2 起为 128 场不同的战斗（之前误为同一场）；0 为这一轮没打（eval_combats = 0）
+            "combat_eval": 2 if combats else 0,     # 2+ means 128 distinct fights (previously all the same by mistake); 0 means none this round (eval_combats = 0)
             "stuck": int(sum(r["stuck"] for r in runs + combats)),
             **_run_diagnostics(runs),
-            # 局外行为：各类局外选择在全部整局里的次数合计（actor.choice_key），看板按局数折算
+            # Out-of-combat behaviour: totals of each out-of-combat choice over all full runs (actor.choice_key); the dashboard normalizes per game
             "choices": dict(sum((Counter(r["choices"]) for r in runs), Counter())),
-            # 选牌奖励：每张牌在第 1/2/3 幕被提供、被选中的次数（card_counts），与社区数据的选取率对照
+            # Card rewards: times each card was offered / picked in acts 1/2/3 (card_counts), to compare with community pick rates
             "cards": merge_cards(r.get("cards") for r in runs),
-            # 古神遗物：每件遗物在第 1/2/3 幕被古神提供、被选中的次数（格式同 cards；"_SCREEN" 为各幕界面数与没选遗物的次数）
+            # Ancient relics: times each relic was offered / picked by an Ancient in acts 1/2/3 (same format as cards; "_SCREEN" = screens per act and times no relic was taken)
             "ancient": merge_cards(r.get("ancient") for r in runs),
-            # 奖励界面与宝箱的遗物（跳过遗物的探针，2026-10-28 起）：每件遗物在第 1/2/3 幕出现、被主动跳过的次数；"_REWARDS"、"_TREASURE" 为两种界面的合计
+            # Reward-screen and chest relics (skip-relic probe, since 2026-10-28): times each relic appeared / was deliberately skipped in acts 1/2/3; "_REWARDS", "_TREASURE" are totals for the two screens
             "relic": merge_cards(r.get("relic") for r in runs),
-            # 路线（只在打开路线摘要时有）：各幕走到 Boss 的局里，实际走的精英、休息处、前面有火堆的精英，与这一幕开头能做到的最多值
+            # Routes (only with route summaries on): in acts reaching the Boss, elites, rest sites and campfire-preceded elites actually taken vs the maximum possible at the start of the act
             "route": merge_route(r.get("route") for r in runs),
         }
         prev = _recent_rates(run_dir / "eval.jsonl", rec["runs"], cfg.eval_high_window, rec["seed_set"])
@@ -312,9 +312,9 @@ def _eval_loop(cfg, weights_path, run_dir, alive, net, snapshot, pool, tasks, co
 
 
 def _keep_runs(d: Path, snapshot: str, version: int, seeds: list, runs: list[dict], keep: int) -> None:
-    """一轮评测的逐局结果按 tools/ability_test.py 的格式写成 d/v<版本>.jsonl，权重另存 d/v<版本>.pt（决策记录 203）。
-    评测与千种子复测用同一个 play、同一批 RT 种子，同一份权重逐局完全相同（决策记录 199 补记），复测这一版本时把这个文件放进结果目录，
-    ability_test 跳过已有的种子，只打其余的。逐局结果留最近 keep 轮，权重留最近 2 轮（每份约 72 MB）。先写临时文件再改名。"""
+    """Write a round's per-game results as d/v<version>.jsonl in tools/ability_test.py format, weights as d/v<version>.pt (decision record 203).
+    Eval and the 1000-seed re-test use the same play and RT seeds, so the same weights give identical games (decision record 199 addendum); when re-testing this version, put this file in the results dir
+    and ability_test skips seeds already present. Per-game results kept for the last keep rounds, weights for the last 2 (~72 MB each). Written to a temp file then renamed."""
     d.mkdir(parents=True, exist_ok=True)
     tmp = d / f"v{version}.jsonl.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -330,14 +330,14 @@ def _keep_runs(d: Path, snapshot: str, version: int, seeds: list, runs: list[dic
 
 
 def _seed_set(cfg, eval_seeds: list) -> str:
-    """这一轮评测的种子口径：EVAL000…、384 个分层 RT 种子（决策记录 198），或种子池（remote_eval.py 按池名设 eval_seed_set，决策记录 240）。"""
+    """Seed set of this round: EVAL000..., 384 stratified RT seeds (decision record 198), or a seed pool (remote_eval.py sets eval_seed_set by pool name, decision record 240)."""
     if not cfg.eval_seeds:
         return "EVAL"
-    return getattr(cfg, "eval_seed_set", None) or f"{len(eval_seeds)} 个分层 RT 种子"
+    return getattr(cfg, "eval_seed_set", None) or f"{len(eval_seeds)} 个分层 RT 种子"  # data value stored in eval.jsonl and compared below; do not translate
 
 
 def _recent_rates(path: Path, runs: int, window: int, seed_set: str | None = None) -> list[float]:
-    """eval.jsonl 里最近 window 轮、局数与种子口径都与这一轮相同的通关率（写入这一轮之前读）。"""
+    """Win rate of the last window rounds in eval.jsonl with the same game count and seed set as this round (read before writing this round)."""
     try:
         with open(path, "rb") as f:
             f.seek(0, 2); f.seek(max(0, f.tell() - 3_000_000))
@@ -358,8 +358,8 @@ def _recent_rates(path: Path, runs: int, window: int, seed_set: str | None = Non
 
 
 def _archive_high(run_dir: Path, snapshot: str, rec: dict, prev: list[float], margin: float, keep: int) -> None:
-    """评测偏高的权重留档到 high/（决策记录 208）：通关率不低于之前若干轮平均 + margin 就留，按时间留最近 keep 份，
-    index.json 记版本、通关率、当时的平均。best/ 只留历来前几名，一阵偏高但不进前几名的会被挤掉，这里另外留。"""
+    """Archive unusually strong weights to high/ (decision record 208): kept if the win rate is >= the mean of the previous rounds + margin, the latest keep by time,
+    with index.json recording version, win rate and the mean at the time. best/ keeps only the all-time top few, so a temporary high outside the top gets evicted; this keeps it separately."""
     if keep <= 0 or len(prev) < 5 or rec.get("win_rate") is None:
         return
     base = sum(prev) / len(prev)
@@ -382,13 +382,13 @@ def _archive_high(run_dir: Path, snapshot: str, rec: dict, prev: list[float], ma
 
 
 def _archive_best(run_dir: Path, snapshot: str, rec: dict, keep: int) -> None:
-    """评测成绩进前 keep 名的权重留档到 best/。2026-10-29 起按通关率排、平均层数只在通关率相同时比（决策记录 196）：
-    平均层数几乎一样的两版，千种子复测的通关率可以差 10 个百分点（第 66,040 与 82,160 版）。没有通关率的旧条目排在最后。"""
+    """Archive weights whose eval ranks in the top keep to best/. Since 2026-10-29 ranked by win rate, with mean floor only as a tiebreak (decision record 196):
+    two versions with nearly equal mean floor can differ by 10 points in 1000-seed re-test win rate (v66,040 vs v82,160). Old entries without a win rate rank last."""
     if keep <= 0 or not rec["runs"]:
         return
     rank = lambda x: (x.get("win_rate", -1.0), x["floor_mean"])
     d = run_dir / "best"; d.mkdir(exist_ok=True)
-    # 换种子口径后通关率不可比（决策记录 240）：只与同口径的条目比、在同口径里留前 keep 名，旧口径的条目不动（没记口径的算分层 RT）
+    # Win rates are not comparable across seed sets (decision record 240): compare and keep top keep only within the same set; entries of other sets are untouched (entries without a set count as stratified RT)
     ss = rec.get("seed_set")
     same = lambda x: x.get("seed_set", "384 个分层 RT 种子") == ss
     all_idx = _read_json(d / "index.json").get("best", [])
@@ -397,7 +397,7 @@ def _archive_best(run_dir: Path, snapshot: str, rec: dict, keep: int) -> None:
         return
     name = f"v{rec['version']}.pt"
     shutil.copyfile(snapshot, d / (name + ".part")); os.replace(d / (name + ".part"), d / name)
-    idx = [x for x in idx if x["file"] != name]     # 回退后同一版本号再进前几名：文件已覆盖，旧条目去掉
+    idx = [x for x in idx if x["file"] != name]     # same version re-entering the top after a rollback: file overwritten, drop the old entry
     idx.append({"version": rec["version"], "file": name, "win_rate": round(rec["win_rate"], 4), "floor_mean": round(rec["floor_mean"], 3),
                 "reach_act2": round(rec["reach_act2"], 3), "time": round(rec["time"], 1), **({"seed_set": ss} if ss else {})})
     idx.sort(key=rank, reverse=True)
@@ -412,13 +412,13 @@ def _archive_best(run_dir: Path, snapshot: str, rec: dict, keep: int) -> None:
     (d / "index.json").write_text(json.dumps({"best": idx[:keep] + other}, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
-# 各幕常规层数（含先古和 Boss）：第一幕 17、第二幕 16；地图加长时实际层数更多，所以幕的起点按上一幕 Boss 所在层算
+# Normal floors per act (incl. Ancient and Boss): act 1 17, act 2 16; longer maps have more floors, so each act starts at the previous act's Boss floor
 ACT_FLOORS = (17, 16)
 
 
 def run_pos(r: dict) -> list[int]:
-    """一局停在哪：[幕, 本幕第几层（先古为第 1 层）, 第几个 Boss（不在 Boss 战为 0；第三幕连打两个为 1、2）]。
-    按幕分开算层数，第二幕地图加长多出的两层算在第二幕里，看板上 Boss 总在各幕末尾。"""
+    """Where a game stopped: [act, floor within act (Ancient = 1), which Boss (0 if not in a Boss fight; 1, 2 for act 3's back-to-back Bosses)].
+    Floors are counted per act; the two extra floors of a longer act 2 map count toward act 2, so Bosses always sit at the end of each act on the dashboard."""
     cs = r.get("combats") or []
     act, f = int(r["act"]), int(r["floor"])
     start = 1
@@ -433,14 +433,14 @@ def run_pos(r: dict) -> list[int]:
 
 
 def _run_diagnostics(runs: list[dict]) -> dict:
-    """死因与牌组规模（引擎的战斗开始信息，见 Snapshot.Extra）。
-    deaths：输掉的局死在哪场战斗（"幕:房间类型:遭遇"，幕从 0 起，按局数从多到少；死在战斗之外记“非战斗”）；
-    deck_at：几个节点上的 [局数, 平均牌数, 平均遗物数, 平均开场血量比例]——第一幕 Boss、第二幕第一场、第二幕 Boss，
-    以及第三幕第一场、第三幕第一个 Boss、第二个 Boss（2026-10-26 起）。
-    deck_bins：同样几个节点按牌组张数分档（actor.DECK_BINS）的分布；两个 Boss 记 [打过的局数, 局数]，第二幕第一场只记局数。
-    bosses：按 Boss 的 [打赢场数, 场数]（"幕:遭遇"，第三幕连打的两个 Boss 各记一场）；卡住的局里最后那场不计。
-    bosses3：第三幕的两个 Boss 按第几个分开记（"1:遭遇"、"2:遭遇"，同样是 [打赢场数, 场数]），场数减打赢就是死在这一场的局数
-    （2026-11-07，用户：“能在看板上加上死因吗？第三幕BOSS分第一个和第二个显示。”deaths 的键不分第几个，原样保留）。"""
+    """Death causes and deck size (engine combat-start info, see Snapshot.Extra).
+    deaths: which fight lost games died in ("act:room type:encounter", act from 0, sorted by count; deaths outside combat are recorded as "非战斗" (non-combat));
+    deck_at: [games, mean cards, mean relics, mean starting HP fraction] at several points -- act 1 Boss, act 2 first fight, act 2 Boss,
+    plus act 3 first fight, act 3 first and second Boss (since 2026-10-26).
+    deck_bins: distribution by deck size (actor.DECK_BINS) at the same points; the two Bosses record [games fought, games], act 2 first fight only games.
+    bosses: per Boss [wins, fights] ("act:encounter", act 3's back-to-back Bosses each count as one); the last fight of stuck games is excluded.
+    bosses3: act 3's two Bosses split by order ("1:encounter", "2:encounter", also [wins, fights]); fights minus wins = games that died there
+    (added 2026-11-07 for the dashboard; deaths keys stay order-agnostic)."""
     deaths = Counter()
     bosses: dict[str, list[int]] = {}
     bosses3: dict[str, list[int]] = {}
@@ -451,8 +451,8 @@ def _run_diagnostics(runs: list[dict]) -> dict:
         cs = r.get("combats") or []
         if not r["win"] and not r["stuck"]:
             last = cs[-1] if cs else None
-            deaths[f"{last['act']}:{last['room']}:{last['encounter']}" if last and last["floor"] == r["floor"] else "非战斗"] += 1
-        k3 = 0      # 这一局打到第三幕的第几个 Boss
+            deaths[f"{last['act']}:{last['room']}:{last['encounter']}" if last and last["floor"] == r["floor"] else "非战斗"] += 1  # "非战斗" is a data key; keep
+        k3 = 0      # which act 3 Boss this game reached
         for j, c in enumerate(cs):
             if c["room"] != "Boss":
                 continue
@@ -488,7 +488,7 @@ def _run_diagnostics(runs: list[dict]) -> dict:
 
 
 class Progress:
-    """评测进度（整局、战斗各完成多少），至多每 2 秒写一次文件。"""
+    """Evaluation progress (full runs and fights completed), written at most every 2 s."""
     def __init__(self, path: Path, base: dict):
         self.path, self.base, self.t = path, base, 0.0
         self.update(0, 0, force=True)
@@ -518,10 +518,10 @@ def _read_json(p: Path) -> dict:
         return {}
 
 
-# ---------------------------------------------------------------- 对局循环
+# ---------------------------------------------------------------- Game loop
 
 def save_replay(rec_dir: str, version, seed, result: dict, steps: list[str]) -> None:
-    """一局回放存成 gzip 压缩的 JSON Lines：第一行是这局的概要，之后每行一步（replay.describe）。先写临时文件再改名。"""
+    """Save a game replay as gzipped JSON Lines: the first line is a summary, then one line per step (replay.describe). Written to a temp file then renamed."""
     try:
         os.makedirs(rec_dir, exist_ok=True)
         head = {"version": version, "seed": seed, "time": time.time(), "win": result["win"], "floor": result["floor"], "act": result["act"],
@@ -533,14 +533,14 @@ def save_replay(rec_dir: str, version, seed, result: dict, steps: list[str]) -> 
             for s in steps:
                 f.write(s + "\n")
         os.replace(tmp, os.path.join(rec_dir, f"{name}.jsonl.gz"))
-    except Exception as e:      # 回放存不下不影响评测
+    except Exception as e:      # failing to save a replay does not affect evaluation
         print(f"Could not save replay: {e}", flush=True)
 
 
 
 def card_counts(offers: dict) -> dict[str, list[int]]:
-    """一局的选牌记录 → {牌: [第1/2/3幕提供次数, 第1/2/3幕选中次数]}；"_SCREEN" 记各幕选牌界面数与跳过数。
-    offers 以 (层数, 提供的牌) 为键，同一次奖励跳过后又回来再选，只按最后一次算。"""
+    """A game's card-pick log -> {card: [offers in acts 1/2/3, picks in acts 1/2/3]}; "_SCREEN" records card-pick screens and skips per act.
+    offers is keyed by (floor, offered cards); if a reward is skipped and then revisited, only the last visit counts."""
     out: dict[str, list[int]] = {}
     for (_, names), (act, picked) in offers.items():
         if not names:
@@ -557,8 +557,8 @@ def card_counts(offers: dict) -> dict[str, list[int]]:
 
 
 def relic_counts(relics: dict) -> dict[str, list[int]]:
-    """一局的遗物记录 → {遗物: [第1/2/3幕出现次数, 第1/2/3幕主动跳过次数]}；"_REWARDS"、"_TREASURE" 记两种界面的合计。
-    同一界面同一件遗物（奖励界面领完卡牌回来还在）只算一次；拿了就不算跳过。"""
+    """A game's relic log -> {relic: [appearances in acts 1/2/3, deliberate skips in acts 1/2/3]}; "_REWARDS", "_TREASURE" record totals for the two screens.
+    The same relic on the same screen (still there after returning from card rewards) counts once; taking it is not a skip."""
     out: dict[str, list[int]] = {}
     for (_, dec, name), (act, st) in relics.items():
         act = min(max(act, 0), 2)
@@ -580,8 +580,8 @@ def merge_cards(items) -> dict[str, list[int]]:
 
 
 class RouteTrack:
-    """一局里按幕记录路线：每幕第一次地图决策时，从各个下一步的路线摘要取这一幕能做到的最多值；之后累计实际走过的节点。
-    只统计走到了 Boss 的幕（中途死掉的幕走的节点偏少，不可比）。"""
+    """Per-act route log for one game: at each act's first map decision, take the act's maximum achievable from the next steps' route summaries; then accumulate nodes actually visited.
+    Only acts that reached the Boss are counted (acts cut short by death visit fewer nodes and are not comparable)."""
 
     def __init__(self):
         self.done: list[list[int]] = []
@@ -594,7 +594,7 @@ class RouteTrack:
         if self.cur is None or self.cur["act"] != o.act:
             self.cur = None
             if (o.tok_feats[np.flatnonzero(o.tok_ints[:, 0] == TokenKind.MAP_NODE), 2] > 0).sum() > 1:
-                return      # 不是这一幕的第一次地图决策（已走过起点以外的节点，如中途开局），这一幕不记
+                return      # not the act's first map decision (nodes beyond the start already visited, e.g. a mid-run start); skip this act
             f = o.tok_feats[rs]
             self.cur = dict(act=int(o.act), e=0, r=0, cov=0, fire=0, best=[int(f[:, 3].max()), int(f[:, 6].max()), int(f[:, 10].max())],
                             tab=[int(x) for x in f[:, 12:16].max(0)])
@@ -615,7 +615,7 @@ class RouteTrack:
 
 
 def merge_route(items) -> dict[str, list[int]]:
-    """各局的路线记录 → {幕: [幕数, 精英, 休息处, 有火堆的精英, 最多精英, 最多休息处, 最多有火堆的精英, 同样精英数下最多休息处] 的合计}。"""
+    """Per-game route logs -> {act: totals of [acts, elites, rest sites, campfire-preceded elites, max elites, max rest sites, max campfire-preceded elites, max rest sites at equal elites]}."""
     out: dict[str, list[int]] = {}
     for rows in items:
         for act, *v in rows or []:
@@ -629,45 +629,45 @@ def merge_route(items) -> dict[str, list[int]]:
 def play(net, device, next_task, envs: int, stop_event, on_done=None, caps: dict | None = None, loop_log: str | None = None,
          version: int | None = None, replay_all: bool = False, on_result=None, all_dir: str | None = None, policy: dict | None = None,
          time_cap: float | None = 600.0) -> list[dict]:
-    """用贪心策略打对局：next_task() 返回 (请求, 对局模式, 类别) 或 None（没有了）。
-    引擎空出来就取下一局；返回每局的结果（含类别 kind），on_done(类别) 在每局结束时调用。
-    caps：各类别的单局步数上限，超过按卡住结束（贪心策略可能来回打转）；最后几十步的决策类型记到 loop_log。
-    time_cap：单局时长上限（秒），超过按卡住结束；引擎在途超过上限再加 60 秒还没回话就结束这个引擎进程（换新进程接着打下一局）。
-      10-31 第 122,770 版的评测里一局在第三幕战斗中反复出牌、选牌，每步越来越慢，31 分钟走了 4,699 步还没到步数上限，整轮评测等它一个（决策记录 212）。
-    整局逐步记下回放（replay.describe，每步一行 JSON 文本），通关的局存到 run_dir/replays/（run_dir 取 loop_log 所在目录）。
-    on_result(结果)：每局结束时立即调用（能力测试用它逐局写结果，tools/ability_test.py）。
-    all_dir：给定时每局整局（不论输赢）另存一份回放到这里（评测的 eval_replay_all，给胜率模型攒数据，决策记录 175）。
-    policy：不用贪心时的出手方式（采样拆分评测，决策记录 197）：{"temp": 温度（>0 时按 softmax(logits / 温度) 采样）,
-    "explore": 强制探索的 explore_probs（整局的局外决策照训练的办法改选）, "seed": 随机数种子,
-    "boss3_snap": 为真时整局打到第三幕第一个 Boss 时记下开打前的快照与两个 Boss（结果的 boss3 项，双 Boss 诊断卷取题用，tools/boss3_exam.py），
-    "boss_snaps": 为真时另记第一、二幕 Boss 开打前的快照（结果的 boss1、boss2 项，取法同 boss3；树搜索在前两幕 Boss 上评测取题用），
-    "mode_as": 网络输入的对局模式一律换成这个（引擎照常按原模式打；模式一致性对照，决策记录 204），
-    "mode_cmp": 每步另用这个模式再算一遍，累计到 policy["_cmp"]：[步数, 两种模式贪心动作相同的步数, KL(原模式 ‖ 对照模式) 之和],
-    "merge": 为真时贪心按等价动作合并（sts2rl.greedy.merged_argmax，决策记录 205），不按单个候选取最大，
-    "bias": {"cards": 卡牌词表名集合, "delta": 加分} 成套偏离测试（决策记录 265）：整局的选卡奖励与商店里，候选涉及这些牌（商店只算买）的对数几率加 delta 再取最大，
-    其余决策照原样}。"""
+    """Play games with the greedy policy: next_task() returns (request, game mode, kind) or None (no more).
+    An idle engine takes the next game; returns per-game results (incl. kind); on_done(kind) is called when each game ends.
+    caps: per-kind step caps; exceeding one ends the game as stuck (greedy play can loop); the last few dozen decision types go to loop_log.
+    time_cap: per-game wall-time cap (s), exceeding it ends the game as stuck; if an in-flight engine has not replied after the cap + 60 s, its process is killed (a new one plays the next game).
+      (Added after one v122,770 eval game kept playing and picking cards in an act 3 fight, slowing every step, taking 4,699 steps in 31 minutes and stalling the round; decision record 212.)
+    Full runs record a step-by-step replay (replay.describe, one JSON line per step); won games are saved to run_dir/replays/ (run_dir = loop_log's directory).
+    on_result(result): called immediately when each game ends (used by the ability test to write results per game, tools/ability_test.py).
+    all_dir: if given, every full run (win or lose) also saves a replay here (eval_replay_all, data for the win-rate model, decision record 175).
+    policy: how to act when not greedy (sampled split evaluation, decision record 197): {"temp": temperature (>0 samples from softmax(logits / temperature)),
+    "explore": forced-exploration explore_probs (full-run out-of-combat decisions perturbed as in training), "seed": random seed,
+    "boss3_snap": if true, record the pre-fight snapshot and both Bosses on reaching act 3's first Boss (result field boss3, for the double-Boss diagnostic exam, tools/boss3_exam.py),
+    "boss_snaps": if true, also record pre-fight snapshots of act 1 and 2 Bosses (result fields boss1, boss2, same method as boss3; for tree-search eval on the first two Bosses),
+    "mode_as": replace the network input's game mode with this (the engine still plays the original mode; mode-consistency check, decision record 204),
+    "mode_cmp": also compute each step with this mode, accumulated in policy["_cmp"]: [steps, steps where both modes' greedy actions match, sum of KL(original ‖ comparison)],
+    "merge": if true, greedy merges equivalent actions (sts2rl.greedy.merged_argmax, decision record 205) instead of per-candidate argmax,
+    "bias": {"cards": set of card vocab names, "delta": bonus} archetype-bias test (decision record 265): in full-run card rewards and shops, add delta to logits of candidates involving these cards (shop: buys only) before argmax,
+    other decisions unchanged}."""
     out = []
     vocab = Catalog().vocab
     pol = policy or {}
     rng = np.random.default_rng(pol.get("seed", 0))
     explore = {k: float(v) for k, v in (pol.get("explore") or {}).items() if float(v) > 0}
     snap_of: dict[int, str] = {}; boss3: dict[int, dict] = {}
-    boss_snaps: dict[int, dict] = {}     # boss_snaps：第一、二幕 Boss 开打前的快照（结果的 boss1、boss2 项）
-    stage2: set[int] = set()     # 连打（spec 带 next_encounter）打到了第二场的引擎（头部 23 为本幕已打赢的 Boss 数）
+    boss_snaps: dict[int, dict] = {}     # boss_snaps: pre-fight snapshots of act 1 and 2 Bosses (result fields boss1, boss2)
+    stage2: set[int] = set()     # engines whose chain (spec with next_encounter) reached the second fight (header 23 = Bosses beaten this act)
     log = open(os.path.join(os.path.dirname(loop_log), "engine.log"), "ab") if loop_log else subprocess.DEVNULL
-    with VecEnv(envs, log=log, engine="csharp") as env:     # 评测始终用游戏本体（准绳），不随采集换引擎
+    with VecEnv(envs, log=log, engine="csharp") as env:     # evaluation always uses the real game engine (the reference), regardless of the collection engine
         start_hp, mode_of, kind_of, steps, recent, req_of, last, combats, choices, offers, routes = {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}
         ancients: dict[int, dict] = {}
-        relics: dict[int, dict] = {}        # 跳过遗物的探针：(层, 界面, 遗物) → [幕, 0 提供 / 1 拿了 / 2 跳过]
-        relic_skips: dict[int, list] = {}   # 主动跳过时的现场（relic_skip_detail）
+        relics: dict[int, dict] = {}        # skip-relic probe: (floor, screen, relic) -> [act, 0 offered / 1 taken / 2 skipped]
+        relic_skips: dict[int, list] = {}   # context of deliberate skips (relic_skip_detail)
         seed_of, tape, tag_of = {}, {}, {}
-        sent: dict[int, list[int]] = {}       # 这一局依次走过的动作、reset 请求原文（卡住时写进 stuck.jsonl，照着重放可复现）
+        sent: dict[int, list[int]] = {}       # actions taken this game and the raw reset request (written to stuck.jsonl when stuck, for reproduction by replay)
         req_full: dict[int, dict] = {}
         rec_dir = os.path.join(os.path.dirname(loop_log), "replays") if loop_log else None
         obs: dict[int, object] = {}
-        t0: dict[int, float] = {}            # 每局开局时刻（单局时长上限）
-        fight0: dict[int, int] = {}          # 整局：最近一次不在战斗中时的步数（单场战斗步数上限 caps["fight"]：连续在战斗中的步数）
-        killed: dict[int, str] = {}          # 因在途超时被结束进程的引擎 → 卡住原因
+        t0: dict[int, float] = {}            # start time of each game (per-game wall-time cap)
+        fight0: dict[int, int] = {}          # full run: step count when last out of combat (single-fight step cap caps["fight"]: consecutive in-combat steps)
+        killed: dict[int, str] = {}          # engines killed for in-flight timeout -> stuck reason
         next_check = time.time() + 5.0
         exhausted = False
 
@@ -695,7 +695,7 @@ def play(net, device, next_task, envs: int, stop_event, on_done=None, caps: dict
             env.send(i, dict({k: x for k, x in req.items() if k != "tag"}, op="reset"))
 
         def finish(i: int, o, stuck: bool, why: str = "") -> None:
-            if stuck and loop_log:      # 现场记录（2026-10-27 起）：与 loop_log 同目录的 stuck.jsonl
+            if stuck and loop_log:      # stuck context (since 2026-10-27): stuck.jsonl next to loop_log
                 try:
                     with open(os.path.join(os.path.dirname(loop_log), "stuck.jsonl"), "a", encoding="utf-8") as f:
                         f.write(json.dumps({"time": round(time.time(), 1), "version": version, "kind": kind_of[i], "reason": why or "engine reported a stuck game",
@@ -724,7 +724,7 @@ def play(net, device, next_task, envs: int, stop_event, on_done=None, caps: dict
             launch(i)
 
         def receive(i: int, o) -> None:
-            if isinstance(o, EngineError):   # 引擎报错：按卡住结束这一局，层数按最后一次观测
+            if isinstance(o, EngineError):   # engine error: end the game as stuck, floor from the last observation
                 start_hp.setdefault(i, (0, 1))
                 p = last.pop(i, None)
                 finish(i, SimpleNamespace(victory=False, floor=p.floor if p else 0, act=p.act if p else 0, hp=p.hp if p else 0), True,
@@ -736,11 +736,11 @@ def play(net, device, next_task, envs: int, stop_event, on_done=None, caps: dict
             if o.extra and "combat" in o.extra:
                 combats[i].append(o.extra["combat"])
                 c = o.extra["combat"]
-                # 第三幕第一个 Boss：本幕还没打过 Boss（第二个 Boss 开打时这一局已经记过了）；头部 17 为紧接着的第二个 Boss（观测格式 15）
+                # Act 3 first Boss: no Boss fought yet this act (the game was already recorded when the second Boss starts); header 17 = the second Boss right after (format 15)
                 if pol.get("boss3_snap") and c.get("room") == "Boss" and c.get("act") == 2 and i not in boss3 and snap_of.get(i) and 0 < int(o.header[17]) < len(vocab):
                     boss3[i] = {"encounter": c["encounter"], "next_encounter": vocab[int(o.header[17])], "hp": c.get("hp"), "max_hp": c.get("max_hp"),
                                 "potions": c.get("potions"), "upgrades": c.get("upgrades"), "deck": c.get("deck"), "snap": snap_of[i]}
-                # 第一、二幕 Boss（boss_snaps，2026-11-17 树搜索在前两幕 Boss 上评测取题用；默认关）：同 boss3 的取法，每幕只记第一次
+                # Act 1 and 2 Bosses (boss_snaps, 2026-11-17, for tree-search eval on the first two Bosses; off by default): same method as boss3, first time per act only
                 if pol.get("boss_snaps") and c.get("room") == "Boss" and c.get("act") in (0, 1) and snap_of.get(i):
                     bs = boss_snaps.setdefault(i, {})
                     key = f"boss{int(c['act']) + 1}"
@@ -756,17 +756,17 @@ def play(net, device, next_task, envs: int, stop_event, on_done=None, caps: dict
                 return
             steps[i] += 1
             recent[i].append(f"{o.decision.name}:{o.num_actions}")
-            # 整局里单场战斗打转（亡灵契约师决策记录第 10 条：十足蜈蚣节段反复接回，无进展判输判不下来，原来要拖到 20,000 步或单局时限）：
-            # 连续在战斗中超过 caps["fight"] 步按卡住结束（结局本来也是“超过步数”卡住、判负，只是早停）；离开战斗就重新数
+            # Single-fight loops in full runs (Necrobinder decision record 10: endlessly reattaching centipede segments where no-progress loss never triggers, which used to run to 20,000 steps or the time cap):
+            # more than caps["fight"] consecutive in-combat steps ends the game as stuck (the outcome was a step-cap stuck loss anyway, just earlier); the count resets on leaving combat
             if kind_of[i] == "run" and caps and caps.get("fight"):
                 if not o.in_combat:
                     fight0[i] = steps[i]
                 elif steps[i] - fight0.get(i, 0) > caps["fight"]:
                     if loop_log:
                         with open(loop_log, "a", encoding="utf-8") as f:
-                            f.write(f"{time.strftime('%F %T')} {kind_of[i]} 单场战斗超过 {caps['fight']} 步（整局第 {steps[i]} 步），第 {o.floor} 层；开局 {req_of[i]}；"
-                                    f"最近决策 {dict(Counter(recent[i]))}\n")
-                    finish(i, o, True, f"单场战斗超过 {caps['fight']} 步")
+                            f.write(f"{time.strftime('%F %T')} {kind_of[i]} single fight exceeded {caps['fight']} steps (run step {steps[i]}), floor {o.floor}; start {req_of[i]}; "
+                                    f"recent decisions {dict(Counter(recent[i]))}\n")
+                    finish(i, o, True, f"single fight exceeded {caps['fight']} steps")
                     return
             if caps and steps[i] > caps.get(kind_of[i], float("inf")):
                 if loop_log:
@@ -799,7 +799,7 @@ def play(net, device, next_task, envs: int, stop_event, on_done=None, caps: dict
                             env.envs[i]._proc.p.kill()
                         except Exception as e:
                             print(f"Could not stop timed-out engine: {e}", flush=True)
-            # 凑批：在途的引擎稍等 2 毫秒，减少推理次数
+            # Batching: wait 2 ms for in-flight engines to reduce inference calls
             deadline = time.time() + 0.002
             while obs and env.pending and time.time() < deadline:
                 for i, o in env.recv_ready(timeout=max(0.0, deadline - time.time())):
@@ -810,7 +810,7 @@ def play(net, device, next_task, envs: int, stop_event, on_done=None, caps: dict
             modes = np.array([pol.get("mode_as", mode_of[i]) for i in ids])
             with torch.no_grad():
                 rg = Ragged.from_obs([obs[i] for i in ids], modes)
-                # 成员结构不同的集成（tools/ability_test.py 的 EnsembleNet）自己按各成员的配置组批
+                # Ensembles with differing member architectures (EnsembleNet in tools/ability_test.py) collate per member config themselves
                 logits, _ = net.from_ragged(rg, device) if hasattr(net, "from_ragged") else net(collate_ragged(rg).to(device))
                 if pol.get("mode_cmp") is not None:
                     l2, _ = net(collate_ragged(Ragged.from_obs([obs[i] for i in ids], np.full(len(ids), pol["mode_cmp"]))).to(device))
@@ -824,7 +824,7 @@ def play(net, device, next_task, envs: int, stop_event, on_done=None, caps: dict
             if pol.get("merge"):
                 pm = torch.softmax(logits.float(), -1).cpu().numpy()
                 acts = [merged_argmax(obs[i], pm[k]) for k, i in enumerate(ids)]
-            if pol.get("bias"):         # 成套偏离测试（决策记录 265）：选卡奖励、商店买牌时偏向指定流派的牌
+            if pol.get("bias"):         # archetype-bias test (decision record 265): favour the given archetype's cards in card rewards and shop buys
                 bset, bd = pol["bias"]["cards"], float(pol["bias"]["delta"])
                 lg = logits.float().cpu().numpy()
                 for k, i in enumerate(ids):
@@ -851,7 +851,7 @@ def play(net, device, next_task, envs: int, stop_event, on_done=None, caps: dict
             for k, (i, a) in enumerate(zip(ids, acts)):
                 if mode_of[i] == MODE_RUN and is_macro(obs[i]):
                     choices[i][choice_key(obs[i], a, vocab)] += 1
-                    nr, ng = skipped_free(obs[i], a, vocab)      # 放弃的无负面遗物、金币（决策记录 160）
+                    nr, ng = skipped_free(obs[i], a, vocab)      # free relics and gold given up (decision record 160)
                     if nr or ng:
                         choices[i]["FREE_SKIP:RELIC"] += nr; choices[i]["FREE_SKIP:GOLD"] += ng
                     if obs[i].decision.name == "EVENT" and (anc := ancient_offer(obs[i], a, vocab)) is not None:

@@ -1,1 +1,1 @@
-"""杀戮尖塔2 强化学习：课程、特征、网络、采集与 PPO 学习。"""
+"""Slay the Spire 2 reinforcement learning: curriculum, features, network, collection and PPO learning."""

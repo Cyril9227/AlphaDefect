@@ -1,14 +1,13 @@
-"""采集端用搜索出手（2026-11-17，局外适应搜索战斗）。
+"""Search-driven play during collection (2026-11-17: adapting out-of-combat decisions to searched combat).
 
-用户：“如果测下来没收益，考虑让模型在训练过程中也能用搜索，也就是说培养局外决策适应搜索战斗能力的水平”；“现在开始准备”。
 
-做法：整局里 cfg.search_collect_rooms（默认 Boss、精英）的战斗照部署的方式出手——首选概率 ≥ tau（不犹豫）取概率最大的动作，犹豫时做整局模式的树搜索
-（tools/future/run_search.py 的 RunTreeRunner，32 次模拟、λ 0.06，同整局千种测试里 68.4% 那组），搜索改选就用搜索的。这些步记为 det（确定性的部署出手）：
-学习端不让它们进策略梯度（动作不是策略采样的），回报照常算，所以局外决策的优势与价值头学到的是“战斗有搜索时”的局面价值。局外决策与其余战斗照常采样。
+Method: in full runs, fights in cfg.search_collect_rooms (default Boss, elite) are played the deployed way: if the top probability is >= tau (no hesitation) take the argmax, otherwise run full-run tree search
+(RunTreeRunner from tools/future/run_search.py, 32 simulations, lambda 0.06, the 68.4% setting in the 1000-run test) and use its choice. These steps are marked det (deterministic deployed actions):
+the learner excludes them from the policy gradient (not policy samples) but computes returns as usual, so out-of-combat advantages and the value head learn state values "with search in combat". Other decisions are sampled as usual.
 
-世界跟根：每局的 reset 请求（t.req）+ 这一局已走的全部动作（t.actions），推演进程 clone 模式快照、恢复（同 run_search）。
-一个采集进程同时打几局时，换局要从头重放，所以用它的采集进程宜每进程 1 个引擎（envs_per_actor 1）。
-网络：建搜索器时把采集进程当前的权重写成临时检查点给它载入；之后采集进程换权重（版本变了）就把权重拷进搜索器的网络。
+Root tracking: each run's reset request (t.req) + all actions taken so far (t.actions); the rollout process snapshots and restores in clone mode (as in run_search).
+When one actor plays several games, switching games requires replay from the start, so actors using this should run 1 engine each (envs_per_actor 1).
+Network: when building the searcher, the actor's current weights are written to a temporary checkpoint for it to load; afterwards, when the actor gets new weights (new version), they are copied into the searcher's network.
 """
 from __future__ import annotations
 
@@ -27,7 +26,7 @@ REPO = Path(__file__).resolve().parents[2]
 class ActorSearch:
     def __init__(self, cfg, net, device, rank: int, version: int):
         if cfg.skip_easy:
-            raise SystemExit("search_collect_rooms 与 skip_easy 不能同时开（跳过战斗的局没法照动作重放）")
+            raise SystemExit("search_collect_rooms and skip_easy cannot both be on (runs with skipped fights cannot be replayed from actions)")
         if str(REPO / "tools" / "future") not in sys.path:
             sys.path.insert(0, str(REPO / "tools" / "future"))
         import run_search as RS
@@ -61,7 +60,7 @@ class ActorSearch:
         return bool(o.in_combat) and t.room in self.rooms
 
     def decide(self, t, o, p: np.ndarray, version: int) -> tuple[int, bool]:
-        """部署方式的出手：返回 (动作, 是否做了搜索)。p 为策略在全部合法候选上的概率（float64）。"""
+        """Deployed-style action: returns (action, whether search ran). p is the policy probability over all legal candidates (float64)."""
         g = int(np.argmax(p))
         self.stat["det"] += 1
         if len(p) <= 1 or not self.R.gated(p):

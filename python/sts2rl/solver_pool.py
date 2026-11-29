@@ -1,12 +1,12 @@
-"""求解器筛选的 Boss 练习（2026-10-25 起）。
+"""Boss practice filtered by the solver (since 2026-10-25).
 
-采集进程在整局里打到各幕 Boss 时（第三幕起于 2026-10-26；A10 最后一幕连打两个 Boss，第二个也导出），按时间间隔把开打前的玩家快照导出到 run_dir/solver/pending/（一份一个文件），
-本机用 Combat Solver 模组求解（tools/solver/label_loop.py），把结果追加到 run_dir/solver/labeled.jsonl。
-求解器知道本场全部随机数，“能赢”只说明这副牌、这个血量在完全信息下有赢法，是上界；它只用来挑练习题，不给模型模仿。
+When an actor reaches an act Boss in a full run (act 3 since 2026-10-26; A10's last act has two Bosses in a row, the second is exported too), the pre-fight player snapshot is exported at intervals to run_dir/solver/pending/ (one file each),
+solved locally with the Combat Solver mod (tools/solver/label_loop.py), and results are appended to run_dir/solver/labeled.jsonl.
+The solver knows all of the fight's randomness, so "winnable" only means this deck and HP have a win under perfect information (an upper bound); it is used only to pick practice positions, never as an imitation target.
 
-战斗课程的 Boss 名额里，用真实快照的那部分按 solver_share 改从“求解器判定能赢”的局面里抽：
-模型还没赢过的局面权重最高，赢得越多权重越低；一半用求解器解过的那个种子（确定有赢法），一半换新种子（防止背下这一场）。
-每个采集进程各自读标签、各自统计胜负。
+Within the curriculum's Boss slots, the real-snapshot share is drawn from "solver says winnable" positions at rate solver_share:
+positions the model has never won get the highest weight, decreasing with wins; half use the solver's seed (a win is known to exist), half a new seed (to avoid memorizing the fight).
+Each actor reads labels and tracks wins on its own.
 """
 from __future__ import annotations
 
@@ -27,18 +27,18 @@ class SolverPool:
         self.pending.mkdir(parents=True, exist_ok=True)
         self.labeled = self.dir / "labeled.jsonl"
         self.offset = 0
-        self.items = [deque(maxlen=cfg.solver_pool) for _ in range(3)]   # 各幕 Boss，能赢的局面
+        self.items = [deque(maxlen=cfg.solver_pool) for _ in range(3)]   # winnable positions per act Boss
         self.by_id: dict[str, dict] = {}
         self.last_export = [0.0, 0.0, 0.0]
         self.exported = 0
-        # 固定考卷里的局面不拿来练（见 tools/exam_build.py）
+        # Positions in the fixed exam are not used for practice (see tools/exam_build.py)
         try:
             self.exam_ids = {it["id"] for it in json.loads((Path(cfg.run_dir) / "exam.json").read_text(encoding="utf-8"))["items"]}
         except Exception:
             self.exam_ids = set()
 
     def maybe_export(self, combat: dict, snap: str) -> None:
-        """整局里一场 Boss 战开打：按幕的时间间隔导出开打前的快照（积压太多时不导出）。"""
+        """A Boss fight starts in a full run: export the pre-fight snapshot at the act's interval (skipped when the backlog is too large)."""
         act = combat["act"]
         if combat["room"] != "Boss" or act >= len(self.cfg.solver_export_every_s):
             return
@@ -63,7 +63,7 @@ class SolverPool:
         os.replace(tmp, self.pending / f"{sid}.json")
 
     def refresh(self) -> None:
-        """读入新追加的标签（只读到最后一个完整行），能赢的放进练习池。"""
+        """Read newly appended labels (up to the last complete line); winnable ones go into the practice pool."""
         try:
             size = self.labeled.stat().st_size
         except OSError:
@@ -91,7 +91,7 @@ class SolverPool:
                 self.by_id[r["id"]] = item
 
     def sample(self, act: int, rng: np.random.Generator, counter: int) -> dict | None:
-        """按权重抽一个能赢的局面：模型还没赢过的为 1，赢过 k 次的为 1/(1+2k)；没有则返回 None。"""
+        """Draw a winnable position by weight: 1 if never won by the model, 1/(1+2k) after k wins; None if empty."""
         if act > 2 or not self.items[act]:
             return None
         pool = list(self.items[act])
@@ -111,13 +111,13 @@ class SolverPool:
 
 
 class LabelStats:
-    """学习进程用：统计标签文件里已标注的局面数和其中能赢的数（各幕），增量读取。"""
+    """For the learner: incrementally count labeled positions and winnable ones (per act) in the label file."""
 
     def __init__(self, run_dir: str):
         self.path = Path(run_dir) / "solver" / "labeled.jsonl"
         self.pending = Path(run_dir) / "solver" / "pending"
         self.offset = 0
-        self.counts = [[0, 0], [0, 0], [0, 0]]       # [幕][能赢, 已标注]
+        self.counts = [[0, 0], [0, 0], [0, 0]]       # [act][winnable, labeled]
 
     def update(self) -> dict:
         try:

@@ -1,4 +1,4 @@
-"""机器资源采样（学习进程里的后台线程）：每 30 秒记一次 CPU、内存、显卡，写 run_dir/resource.jsonl。"""
+"""Machine resource sampling (background thread in the learner): logs CPU, memory and GPU every 30 s to run_dir/resource.jsonl."""
 from __future__ import annotations
 
 import json

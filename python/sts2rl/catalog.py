@@ -1,4 +1,4 @@
-"""内容目录（engine/catalog/<版本>/catalog.json）的读取与查询。"""
+"""Reading and querying the content catalog (engine/catalog/<version>/catalog.json)."""
 from __future__ import annotations
 
 import json
@@ -12,7 +12,7 @@ REPO = Path(__file__).resolve().parents[2]
 
 class Catalog:
     def __init__(self, version: str = GAME_VERSION):
-        """version 默认为 engine/game_version.txt 里的游戏版本（sts2env.gamever）。"""
+        """version defaults to the game version in engine/game_version.txt (sts2env.gamever)."""
         path = catalog_path(version)
         doc = json.loads(path.read_text(encoding="utf-8"))
         self.version = doc["game_version"]
@@ -34,7 +34,7 @@ class Catalog:
         for e in self.of("RELIC"):
             if e.get("pool") not in pools or e.get("rarity") not in rarities:
                 continue
-            # 获得时有效果的遗物（选牌、给奖励等）不放进战斗课程，避免开局前出现额外的决策
+            # Relics with on-obtain effects (card picks, rewards, etc.) are excluded from the combat curriculum to avoid extra decisions before the fight
             if exclude_obtain_effects and "hook:AfterObtained" in e["signature"]:
                 continue
             out.append(e["key"].split(".", 1)[1])

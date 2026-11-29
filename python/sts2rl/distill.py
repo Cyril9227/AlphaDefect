@@ -1,15 +1,15 @@
-"""搜索蒸馏（2026-10-27 起）：把 Boss 战确定化搜索选出的动作当作策略的辅助目标。
+"""Search distillation (since 2026-10-27): use actions chosen by determinized Boss-fight search as an auxiliary policy target.
 
-标签由 A 上的 tools/distill/label_worker.py 产出（每个搜索过的决策一条：观测、网络原本的选择、搜索的选择），
-经本机中转 tools/distill/relay.py 放进 run_dir/distill/inbox/*.pkl.gz。学习进程每 distill_poll_s 秒收一次，
-收进来的文件随即删掉；标签按产出时用的检查点版本计龄，超过 distill_max_age 版或总数超过 distill_cap 时丢最旧的。
+Labels come from tools/distill/label_worker.py on A (one per searched decision: observation, the network's original choice, the search's choice),
+relayed locally by tools/distill/relay.py into run_dir/distill/inbox/*.pkl.gz. The learner collects them every distill_poll_s seconds and
+deletes the files; labels are aged by the checkpoint version that produced them, and the oldest are dropped beyond distill_max_age versions or distill_cap total.
 
-每次 PPO 更新之后（与牌组打分头同样的做法）抽 distill_batch 条训练一步：
-损失 = distill_coef × 加权交叉熵（目标为搜索的选择；改选了的权重 1，没改选的 distill_same_w）。
-没改选的标签只说明“没有哪个候选显著更好”，权重给小，免得只是把策略压得更尖。
+After each PPO update (as with the deck-scoring head) sample distill_batch labels and take one step:
+loss = distill_coef x weighted cross-entropy (target = search choice; weight 1 where search changed the choice, distill_same_w otherwise).
+An unchanged label only says "no candidate was clearly better", so it gets a small weight to avoid merely sharpening the policy.
 
-诊断（每批新到的标签在训练之前先看一眼）：当前网络的首选与搜索的选择一致的比例，改选与没改选的分开记。
-产出这些标签的网络在改选处的首选必定是原来那个（一致率为 0），所以改选处的一致率上升，说明网络在没见过的局面上学到了搜索的选择。
+Diagnostics (each new batch is checked before training): fraction where the current network's top choice matches the search, tracked separately for changed and unchanged.
+The producing network's top choice at changed labels is by definition the original one (0% agreement), so rising agreement there means the network learned the search's choice on unseen states.
 """
 from __future__ import annotations
 
@@ -31,9 +31,9 @@ class DistillBuffer:
         self.cfg = cfg
         self.inbox = Path(cfg.run_dir) / "distill" / "inbox"
         self.inbox.mkdir(parents=True, exist_ok=True)
-        self.chunks: list[dict] = []      # 每个标签文件一块：view、label、weight、version、changed、act
+        self.chunks: list[dict] = []      # one chunk per label file: view, label, weight, version, changed, act
         self.last_poll = 0.0
-        self.fresh = [0, 0, 0, 0]         # 本次记录以来新到的：[改选条数, 其中网络首选一致, 没改选条数, 其中一致]
+        self.fresh = [0, 0, 0, 0]         # new since last log: [changed, of which net agrees, unchanged, of which agrees]
         self.new_files = self.bad_files = 0
         self.steps = 0
 
@@ -51,7 +51,7 @@ class DistillBuffer:
         return np.concatenate(out) == label
 
     def poll(self, net, version: int, device, bf16: bool) -> None:
-        """收新到的标签文件（并先记一致率），丢掉过旧的标签。"""
+        """Collect new label files (recording agreement first) and drop stale labels."""
         if time.time() - self.last_poll < self.cfg.distill_poll_s:
             return
         self.last_poll = time.time()
@@ -64,7 +64,7 @@ class DistillBuffer:
                 ok, rec = False, None
             f.unlink(missing_ok=True)
             if not ok:
-                self.bad_files += 1      # 观测格式不对或文件坏了：丢掉，记数
+                self.bad_files += 1      # wrong observation format or corrupt file: drop and count
                 continue
             label, changed = rec["label"], rec["changed"]
             was = net.training
@@ -81,7 +81,7 @@ class DistillBuffer:
             self.chunks.pop(0)
 
     def step(self, net, opt, device, bf16: bool) -> dict:
-        """抽一批训练一步，返回这一步的损失与命中率（训练之前的）。标签不够一批时不训练。"""
+        """Sample a batch and take one step; returns the loss and hit rate (before the step). No training if there are fewer labels than a batch."""
         n = len(self)
         if not self.chunks or n < self.cfg.distill_batch or self.cfg.distill_coef <= 0:
             return {}
@@ -112,7 +112,7 @@ class DistillBuffer:
                                                                      round(float(hit[~ch].mean()), 4) if (~ch).any() else None]}
 
     def stats(self) -> dict:
-        """记到 log.jsonl：缓冲里的标签数（其中改选的）、本次记录以来新到的一致率计数、收到的文件数、坏文件数、已训练步数。"""
+        """Log to log.jsonl: labels in buffer (changed ones), agreement counts since last log, files received, bad files, training steps."""
         out = {"distill_n": [len(self), int(sum(c["changed"].sum() for c in self.chunks))], "distill_fresh": self.fresh,
                "distill_files": self.new_files, "distill_bad": self.bad_files, "distill_steps": self.steps}
         self.fresh = [0, 0, 0, 0]; self.new_files = 0

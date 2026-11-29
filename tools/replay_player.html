@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>对局回放</title>
+<title>Run Replay</title>
 <meta name="robots" content="noindex, nofollow">
 <style>
 :root {
@@ -47,7 +47,7 @@ aside.floors { border-right: 1px solid var(--line); background: var(--panel); pa
 .floor.cur { border-left-color: var(--accent); background: var(--panel2); }
 .floor .no { color: var(--faint); text-align: right; font-variant-numeric: tabular-nums; font-size: 12px; }
 .floor img { width: 22px; height: 22px; object-fit: contain; }
-/* 古神节点的图标是白色剪影（游戏里另行上色） */
+/* Ancient node icons are white silhouettes (the game tints them separately) */
 img.tint, image.tint { filter: brightness(0) saturate(100%) invert(62%) sepia(62%) saturate(520%) hue-rotate(5deg); }
 .floor .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .floor .side { display: flex; gap: 5px; align-items: center; font-size: 11px; color: var(--faint); font-variant-numeric: tabular-nums; }
@@ -159,7 +159,7 @@ kbd { border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; font-si
 .empty { color: var(--faint); padding: 40px; text-align: center; }
 a.btn { text-decoration: none; color: inherit; }
 
-/* 平板与手机：三栏改成上下排，层列表变成可横向滑动的一行 */
+/* Tablet and phone: the three columns stack vertically, and the floor list becomes one horizontally scrollable row */
 @media (max-width: 1100px) {
   main { grid-template-columns: minmax(0, 1fr) 320px; }
   aside.floors { grid-column: 1 / -1; display: flex; overflow-x: auto; overflow-y: hidden; border-right: 0; border-bottom: 1px solid var(--line); padding: 4px 6px 6px; max-height: 92px; }
@@ -196,43 +196,43 @@ a.btn { text-decoration: none; color: inherit; }
 </head>
 <body>
 <header>
-  <a class="btn home" id="home" href="#" title="回到训练看板">← 看板</a>
-  <h1>对局回放</h1>
-  <select id="pick" title="选择一局"></select>
+  <a class="btn home" id="home" href="#" title="Back to the training dashboard">← Dashboard</a>
+  <h1>Run Replay</h1>
+  <select id="pick" title="Pick a run"></select>
   <span id="info" class="meta"></span>
   <span style="flex:1"></span>
-  <button class="btn" id="theme" title="切换深浅色">◐</button>
+  <button class="btn" id="theme" title="Toggle light/dark">◐</button>
 </header>
 <div class="controls">
-  <button class="btn" id="b-first" title="开头（Home）">⏮</button>
-  <button class="btn" id="b-prevf" title="上一层（Shift+←）">⇤ 层</button>
-  <button class="btn" id="b-prev" title="上一步（←）">◀</button>
-  <button class="btn" id="b-play" title="播放 / 暂停（空格）">▶ 播放</button>
-  <button class="btn" id="b-next" title="下一步（→）">▶</button>
-  <button class="btn" id="b-nextf" title="下一层（Shift+→）">层 ⇥</button>
-  <button class="btn" id="b-flag" title="下一个值得复查的决策（F）">⚑ 下一个可疑</button>
-  <label class="meta" title="“下一个可疑”也停在模型拿不准（概率低于 25%）的步"><input type="checkbox" id="weak"> 含拿不准</label>
-  <select id="speed" title="播放速度"><option value="1200">慢</option><option value="600" selected>中</option><option value="250">快</option></select>
-  <input type="range" id="slider" min="0" max="0" value="0" aria-label="进度">
+  <button class="btn" id="b-first" title="Start (Home)">⏮</button>
+  <button class="btn" id="b-prevf" title="Previous floor (Shift+←)">⇤ Floor</button>
+  <button class="btn" id="b-prev" title="Previous step (←)">◀</button>
+  <button class="btn" id="b-play" title="Play / pause (Space)">▶ Play</button>
+  <button class="btn" id="b-next" title="Next step (→)">▶</button>
+  <button class="btn" id="b-nextf" title="Next floor (Shift+→)">Floor ⇥</button>
+  <button class="btn" id="b-flag" title="Next decision worth reviewing (F)">⚑ Next suspect</button>
+  <label class="meta" title="Next suspect also stops where the model is unsure (probability below 25%)"><input type="checkbox" id="weak"> Include unsure</label>
+  <select id="speed" title="Playback speed"><option value="1200">Slow</option><option value="600" selected>Medium</option><option value="250">Fast</option></select>
+  <input type="range" id="slider" min="0" max="0" value="0" aria-label="Progress">
   <span class="count" id="count"></span>
 </div>
 <main>
   <aside class="floors" id="floors"></aside>
-  <section class="stage" id="stage"><div class="empty">加载中…</div></section>
+  <section class="stage" id="stage"><div class="empty">Loading…</div></section>
   <section class="decision" id="decision"></section>
 </main>
 <script src="names.js"></script>
 <script>
 "use strict";
-// 回放列表会更新：带时间戳加载，避免手机浏览器用缓存里的旧列表
+// The replay list changes: load it with a timestamp so phone browsers do not use a stale cached list
 document.write('<script src="replays.js?' + Date.now() + '"><\/script>');
 </script>
 <script>
 "use strict";
 const N = window.NAMES || [], R = window.REPLAYS || [], ENC = window.ENC || {};
 document.getElementById("home").href = window.HOME_URL || "../index.html";
-const DK = ["卡住", "战斗", "选牌", "卡牌奖励", "选卡包", "领取奖励", "事件", "休息处", "商店", "宝箱", "占卜", "选路线", "结束"];
-const SEL = ["变换", "消耗", "删除", "附魔", "弃牌", "升级"];
+const DK = ["Stuck", "Combat", "Card select", "Card reward", "Pack select", "Claim reward", "Event", "Rest site", "Shop", "Chest", "Divination", "Map path", "End"];
+const SEL = ["Transform", "Exhaust", "Remove", "Enchant", "Discard", "Upgrade"];
 const T = { CREATURE: 2, POWER: 3, CARD: 4, RELIC: 5, POTION: 6, MAP: 8, OPTION: 9 };
 const ORB_COLOR = { "闪电": "#f5d442", "冰霜": "#7fd3ff", "黑暗": "#b07cff", "等离子": "#ff9ad5", "玻璃": "#e8f4ff" };
 const NODE_ICON = { "普通战斗": "map_monster", "精英": "map_elite", "休息处": "map_rest", "商店": "map_shop", "宝箱": "map_chest", "问号": "map_unknown", "Boss": "map_chest_boss", "古神": "ancient_node_neow" };
@@ -249,9 +249,9 @@ const img = (src, alt = "") => `<img src="${src}" alt="${esc(alt)}" loading="laz
 const pct = p => (p >= 0.01 ? Math.round(p * 100) + "%" : "<1%");
 let rep = null, i = 0, timer = null, flagsAt = [];
 
-// 描述文字：游戏用 SmartFormat 的格式语法——{名字}、{名字:diff()} 代入数值，{名字:energyIcons(n)} 是能量图标，
-// {名字:plural:单数|复数}，{名字:真时文本|假时文本} 按真假选（如 {InCombat:…}，战斗中才显示的计算结果）。
-// ctx：vars 基础数值，dmg / blk 这张牌当前的伤害、格挡，amount 能力层数；按图鉴的样子显示，不算战斗中才有的部分。
+// Description text: the game uses SmartFormat syntax: {Name} and {Name:diff()} substitute values, {Name:energyIcons(n)} is an energy icon,
+// {Name:plural:singular|plural}, {Name:trueText|falseText} picks by truthiness (e.g. {InCombat:...}, computed values shown only in combat).
+// ctx: vars = base values, dmg / blk = this card's current damage and block, amount = power stacks; rendered as in the compendium, without combat-only parts.
 function splitTop(t) {
   let d = 0;
   for (let k = 0; k < t.length; k++) {
@@ -270,8 +270,8 @@ function fmtVal(name, ctx) {
   if (/upgraded/i.test(name)) return (ctx.upg || 0) > 0;
   if (v[name] != null) return v[name];
   if (v[name.replace(/^Calculated/, "")] != null) return v[name.replace(/^Calculated/, "")];
-  if (/Name(\.|$)/.test(name)) return ctx.owner || "该单位";                // 能力的持有者（{OwnerName} 等）
-  if (ctx.amount != null && /Power$|Loss$|Amount$/.test(name)) return ctx.amount;   // 卡牌附带的临时能力：数值就是层数
+  if (/Name(\.|$)/.test(name)) return ctx.owner || "this unit";                // owner of the power ({OwnerName} etc.)
+  if (ctx.amount != null && /Power$|Loss$|Amount$/.test(name)) return ctx.amount;   // temporary power attached to a card: the value is its stack count
   return undefined;
 }
 const fmtShow = v => (v == null ? "?" : typeof v === "number" ? (Number.isInteger(v) ? v : +v.toFixed(2)) : v);
@@ -283,15 +283,15 @@ function fmtField(body, ctx) {
   const fn = rest.match(/^(\w+)\(([^()]*)\)$/);
   if (fn) {
     const arg = fn[2] !== "" ? fn[2] : fmtShow(v);
-    // energyPrefix:energyIcons(1) 是一个单独的能量图标，不是“1 点能量”：前面紧跟数字时读作“费”（“所有 0 费牌”“耗能增加 1 费”），否则读作“能量”
-    if (fn[1] === "energyIcons") return v == null && name === "energyPrefix" ? "\u0001" : `${arg}点能量`;
-    if (fn[1] === "starIcons") return `${arg}颗星`;
+    // energyPrefix:energyIcons(1) is a standalone energy icon, not "1 energy": right after a number it reads as "cost" (e.g. "all 0-cost cards"), otherwise as "energy"
+    if (fn[1] === "energyIcons") return v == null && name === "energyPrefix" ? "\u0001" : `${arg} energy`;
+    if (fn[1] === "starIcons") return `${arg} stars`;
     if (fn[1] === "percentMore" || fn[1] === "percentLess") return v == null ? "?" : Math.round(Math.abs(v) * 100) + "%";
     if (fn[1] === "abs") return v == null ? "?" : fmtShow(Math.abs(v));
     return fmtShow(v);
   }
   if (rest.startsWith("plural:")) { const [a, b] = splitTop(rest.slice(7)); return fmt(Number(v) === 1 ? a : (b ?? a), ctx); }
-  if (rest.startsWith("cond:")) {           // {X:cond:<0?甲|==1?乙|丙}：按条件挑第一段成立的，没有就用最后一段
+  if (rest.startsWith("cond:")) {           // {X:cond:<0?A|==1?B|C}: pick the first segment whose condition holds, else the last one
     const segs = splitAll(rest.slice(5));
     for (const g of segs) {
       const m = g.match(/^([<>=!]=?)(-?[\d.]+)\?([\s\S]*)$/);
@@ -302,12 +302,12 @@ function fmtField(body, ctx) {
     return "";
   }
   const ch = rest.match(/^choose\(([^)]*)\):([\s\S]*)$/);
-  if (ch) {                                  // {X:choose(1|2):甲|乙|其余}：值等于第几个选项就用第几段
+  if (ch) {                                  // {X:choose(1|2):A|B|other}: use the segment matching the value's option index
     const opts = ch[1].split("|"), segs = splitAll(ch[2]);
     const k = opts.indexOf(String(v));
     return fmt(k >= 0 ? segs[k] ?? "" : segs.length > opts.length ? segs[segs.length - 1] : "", ctx);
   }
-  const [a, b] = splitTop(rest.replace(/^show:/, ""));   // {X:真时|假时}、{IfUpgraded:show:升级后|升级前}
+  const [a, b] = splitTop(rest.replace(/^show:/, ""));   // {X:ifTrue|ifFalse}, {IfUpgraded:show:upgraded|base}
   return fmt(v ? a : (b ?? ""), ctx);
 }
 function splitAll(t) { const out = []; let r = [t, null]; do { r = splitTop(r[0]); out.push(r[0]); r = [r[1], null]; } while (r[0] != null); return out; }
@@ -320,15 +320,15 @@ function fmt(t, ctx = {}) {
     out += fmtField(t.slice(i + 1, j), ctx);
     i = j + 1;
   }
-  return out.replace(/(\d)((?:\[\/?\w+\])*)\u0001/g, "$1$2费").replace(/\u0001/g, "能量").replace(/%%/g, "%").replace(/\n{2,}/g, "\n").trim();
+  return out.replace(/(\d)((?:\[\/?\w+\])*)\u0001/g, "$1$2 cost").replace(/\u0001/g, "energy").replace(/%%/g, "%").replace(/\n{2,}/g, "\n").trim();
 }
 const descOf = (id, ctx = {}) => fmt(desc(id), { vars: N[id] ? N[id][3] : {}, ...ctx });
 
-// ---------- 小部件
+// ---------- widgets
 function vital(hp, m, b, big) {
   const p = m ? Math.max(0, Math.min(1, hp / m)) : 0;
-  return `<div class="vital">${b ? `<span class="shield" title="格挡 ${b}">${img(asset("intents", "intent_defend"), "格挡")}<b>${b}</b></span>` : ""}
-    <div class="hpbar ${b ? "blocked" : ""} ${big ? "big" : ""}"><i style="width:${(p * 100).toFixed(1)}%"></i><span>${hp} / ${m}</span></div>${b ? `<span class="blk">格挡 ${b}</span>` : ""}</div>`;
+  return `<div class="vital">${b ? `<span class="shield" title="Block ${b}">${img(asset("intents", "intent_defend"), "Block")}<b>${b}</b></span>` : ""}
+    <div class="hpbar ${b ? "blocked" : ""} ${big ? "big" : ""}"><i style="width:${(p * 100).toFixed(1)}%"></i><span>${hp} / ${m}</span></div>${b ? `<span class="blk">Block ${b}</span>` : ""}</div>`;
 }
 function powerIcons(ps, owner) {
   return `<div class="powers">${(ps || []).map(([id, n]) =>
@@ -339,7 +339,7 @@ const potionIcon = id => `<span class="ico" title="${esc(nm(id) + "\n" + descOf(
 function cardTile(id, upg, o = {}) {
   const [type, rar] = (tag(id) || "|").split("|");
   const text = descOf(id, { dmg: o.dmg, blk: o.blk, upg });
-  const stats = [o.dmg ? `伤害 ${o.dmg}` : "", o.blk ? `格挡 ${o.blk}` : ""].filter(Boolean).join(" · ");
+  const stats = [o.dmg ? `Damage ${o.dmg}` : "", o.blk ? `Block ${o.blk}` : ""].filter(Boolean).join(" · ");
   return `<div class="card ${type} ${o.cls || ""}" title="${esc(nm(id) + up(upg) + "\n" + text)}">
     ${(o.cost ?? baseCost(id)) != null && (o.cost ?? baseCost(id)) >= -1 ? `<span class="cost">${img(asset("ui", "energy_defect"))}<b>${(o.cost ?? baseCost(id)) < 0 ? "X" : (o.cost ?? baseCost(id))}</b></span>` : ""}
     ${rar && rar !== "Common" && rar !== "Basic" ? `<span class="rar ${rar}" title="${rar}"></span>` : ""}
@@ -349,13 +349,13 @@ function cardTile(id, upg, o = {}) {
     ${o.prob != null ? `<span class="prob">${pct(o.prob)}</span>` : ""}</div>`;
 }
 
-// ---------- 名字与候选
+// ---------- names and candidates
 function objName(o, st) {
   if (!o) return "";
   const [k, id, z, ex] = o;
   if (k === T.CARD) return nm(id) + up(ex);
   if (k === T.CREATURE) {
-    if (z === 1) return "自己";
+    if (z === 1) return "self";
     const same = st && st.en ? st.en.filter(x => x.n === id).length : 1;
     return nm(id) + (same > 1 ? " #" + ex : "");
   }
@@ -365,51 +365,51 @@ function objName(o, st) {
     if (s === "金币" && v) s += " " + v;
     return s;
   }
-  if (k === T.MAP) return nm(id) + `（第 ${ex[0] + 1} 行第 ${ex[1] + 1} 列）`;
+  if (k === T.MAP) return nm(id) + ` (row ${ex[0] + 1}, col ${ex[1] + 1})`;
   return nm(id);
 }
 function candText(c, st) {
   const [k, A, B, kk, f0, f1, f2] = c;
   const a = esc(objName(A, st)), b = esc(objName(B, st));
   switch (k) {
-    case 1: return "结束回合";
-    case 2: return `打出 <b>${a}</b>` + (B ? ` → ${b}` : "");
-    case 3: return `使用药水 <b>${a}</b>` + (B ? ` → ${b}` : "");
-    case 4: return `丢弃药水 ${a}`;
-    case 5: return `选 <b>${a}</b>`;
-    case 6: return "确认选择";
-    case 7: return `拿 <b>${a}</b>`;
+    case 1: return "End turn";
+    case 2: return `Play <b>${a}</b>` + (B ? ` → ${b}` : "");
+    case 3: return `Use potion <b>${a}</b>` + (B ? ` → ${b}` : "");
+    case 4: return `Discard potion ${a}`;
+    case 5: return `Select <b>${a}</b>`;
+    case 6: return "Confirm selection";
+    case 7: return `Take <b>${a}</b>`;
     case 8: return esc(nm(kk));
-    case 9: return `选第 ${f0 + 1} 包`;
-    case 10: return `领取 ${a}`;
-    case 11: return "离开 / 跳过";
+    case 9: return `Pick pack ${f0 + 1}`;
+    case 10: return `Claim ${a}`;
+    case 11: return "Leave / skip";
     case 12: return a + (B ? ` <span class="meta">（${b}）</span>` : "");
     case 13: return a;
-    case 14: return `购买 <b>${a}</b>` + (f0 ? `（${f0} 金）` : "");
-    case 15: return `前往 ${a}`;
-    case 16: return `拿遗物 <b>${a}</b>`;
-    case 17: return "不拿遗物";
-    case 18: return `占卜格子 (${f0}, ${f1}) · ${f2 ? "大" : "小"}`;
+    case 14: return `Buy <b>${a}</b>` + (f0 ? ` (${f0} gold)` : "");
+    case 15: return `Go to ${a}`;
+    case 16: return `Take relic <b>${a}</b>`;
+    case 17: return "Skip relic";
+    case 18: return `Divination cell (${f0}, ${f1}) · ${f2 ? "large" : "small"}`;
   }
-  return "动作 " + k;
+  return "Action " + k;
 }
 
-// ---------- 值得复查的决策（只是提示，不一定是错）
+// ---------- decisions worth reviewing (hints only, not necessarily mistakes)
 function flagsOf(st, k, steps) {
   const out = [], c = st.c[st.a];
   const pChosen = (st.pr.find(x => x[0] === st.a) || [0, 0])[1];
-  if (pChosen < 0.25) out.push({ weak: true, t: `模型拿不准：选中的这项概率只有 ${Math.round(pChosen * 100)}%` });
+  if (pChosen < 0.25) out.push({ weak: true, t: `Model unsure: the chosen option had only ${Math.round(pChosen * 100)}%` });
   if (st.d === 1 && c && c[0] === 1) {
     const e = st.g[5], playable = (st.hand || []).filter(h => h[3] && h[2] >= 0 && h[2] <= e);
-    if (e > 0 && playable.length) out.push({ t: `还有 ${e} 点能量、${playable.length} 张能打的牌就结束了回合` });
+    if (e > 0 && playable.length) out.push({ t: `Ended the turn with ${e} energy and ${playable.length} playable cards left` });
   }
-  if (st.d === 7 && c && c[1] && nm(c[1][1]).includes("休息") && st.g[2] >= 0.9 * st.g[3]) out.push({ t: `血量 ${st.g[2]}/${st.g[3]} 时选了休息` });
-  if (k === steps.length - 1 && !rep.head.win && (st.pot || []).length) out.push({ t: `输掉时身上还有 ${st.pot.length} 瓶药水没用` });
+  if (st.d === 7 && c && c[1] && nm(c[1][1]).includes("休息") && st.g[2] >= 0.9 * st.g[3]) out.push({ t: `Rested at ${st.g[2]}/${st.g[3]} HP` });
+  if (k === steps.length - 1 && !rep.head.win && (st.pot || []).length) out.push({ t: `Lost with ${st.pot.length} unused potions` });
   return out;
 }
 
-// ---------- 层
-const bossIcon = enc => enc.toLowerCase().replace(/_boss$/, "") + "_boss";      // 战绩页的 Boss 图标（replay_assets.py），12 个 Boss 齐全
+// ---------- floors
+const bossIcon = enc => enc.toLowerCase().replace(/_boss$/, "") + "_boss";      // boss icons from the run history page (replay_assets.py), all 12 bosses
 function buildFloors() {
   const cmb = {}, fl = [];
   (rep.head.combats || []).forEach(c => { cmb[c.floor] = c; });
@@ -419,24 +419,24 @@ function buildFloors() {
     e.kinds.add(s.d);
     if (flagsAt[k].some(x => !x.weak)) e.flags++; else if (flagsAt[k].length) e.weak++;
     if (!e.name && s.d === 6) {
-      // 事件名取自选项的键（“事件 · 选项”）；古神（Neow 等）的遗物选项键里带遗物名、不在词表
+      // event name comes from the option key ("event · option"); ancient (Neow etc.) relic option keys carry the relic name and are not in the vocab
       const o = s.c.map(c => c[1]).find(o => o && o[0] === T.OPTION && o[1] > 1 && nm(o[1]).includes(" · "));
-      e.name = o ? nm(o[1]).split(" · ")[0] : "古神"; e.ancient = !o;
+      e.name = o ? nm(o[1]).split(" · ")[0] : "Ancient"; e.ancient = !o;
     }
   });
   fl.forEach(e => {
     const c = cmb[e.floor];
     if (c) { e.name = ENC[c.encounter] || c.encounter; e.icon = c.room === "Boss" ? bossIcon(c.encounter) : c.room === "Elite" ? "map_elite" : "map_monster"; }
-    else if (e.kinds.has(8)) { e.icon = "map_shop"; e.name = "商店"; }
-    else if (e.kinds.has(7)) { e.icon = "map_rest"; e.name = "休息处"; }
-    else if (e.kinds.has(9)) { e.icon = "map_chest"; e.name = "宝箱"; }
-    else if (e.kinds.has(6) || e.kinds.has(10)) { e.icon = e.ancient ? "ancient_node_neow" : "map_unknown"; e.name = e.name || "事件"; }
-    else { e.icon = "top_bar_map"; e.name = e.floor === 0 ? "开局" : "地图"; }
+    else if (e.kinds.has(8)) { e.icon = "map_shop"; e.name = "Shop"; }
+    else if (e.kinds.has(7)) { e.icon = "map_rest"; e.name = "Rest site"; }
+    else if (e.kinds.has(9)) { e.icon = "map_chest"; e.name = "Chest"; }
+    else if (e.kinds.has(6) || e.kinds.has(10)) { e.icon = e.ancient ? "ancient_node_neow" : "map_unknown"; e.name = e.name || "Event"; }
+    else { e.icon = "top_bar_map"; e.name = e.floor === 0 ? "Start" : "Map"; }
   });
   return fl;
 }
 
-// ---------- 地图（可滚动）
+// ---------- map (scrollable)
 function mapView(st) {
   const nodes = st.map, cw = 96, rh = 66, pad = 50;
   const rows = Math.max(...nodes.map(n => n[0])) + 1;
@@ -448,7 +448,7 @@ function mapView(st) {
   const edges = [], seen = new Set();
   const add = (r1, c1, r2, c2) => { const kk = [r1, c1, r2, c2].join(); if (!seen.has(kk)) { seen.add(kk); edges.push([r1, c1, r2, c2]); } };
   nodes.forEach(n => [n[6], n[7], n[8]].forEach(c => { if (c > 0) add(n[0], n[1], n[0] + 1, c - 1); }));
-  // 观测里每个节点最多记 3 条连线，起点可能连着更多的第一行节点；当前位置到各个可选节点的线按候选补上
+  // the observation records at most 3 edges per node, and the start may connect to more first-row nodes; edges from the current position to each selectable node are added from the candidates
   if (cur) st.c.forEach(c => { if (c[0] === 15 && c[1]) add(cur[0], cur[1], c[1][3][0], c[1][3][1]); });
   const bossEnc = (rep.head.combats || []).find(c => c.room === "Boss" && c.act === st.g[0]);
   let svg = "";
@@ -466,29 +466,29 @@ function mapView(st) {
       ${n[4] ? `<circle cx="${x}" cy="${y}" r="${s / 2 + 6}" fill="color-mix(in srgb, var(--accent) 28%, transparent)" stroke="var(--accent)" stroke-width="3"/>` : ""}
       ${isC && !n[4] ? `<circle cx="${x}" cy="${y}" r="${s / 2 + 6}" fill="none" stroke="var(--accent)" stroke-width="3" stroke-dasharray="6 4"/>` : ""}
       <circle cx="${x}" cy="${y}" r="${s / 2 + 1}" fill="var(--node)" stroke="${n[3] && !n[4] ? "var(--muted)" : "none"}" stroke-width="2"/>
-      <image class="${icon.startsWith("ancient") ? "tint" : ""}" href="${asset("ui", icon)}" x="${x - s / 2}" y="${y - s / 2}" width="${s}" height="${s}"><title>${esc(t)}（第 ${n[0] + 1} 行）</title></image></g>`;
+      <image class="${icon.startsWith("ancient") ? "tint" : ""}" href="${asset("ui", icon)}" x="${x - s / 2}" y="${y - s / 2}" width="${s}" height="${s}"><title>${esc(t)} (row ${n[0] + 1})</title></image></g>`;
   });
-  const leg = [["map_monster", "普通战斗"], ["map_elite", "精英"], ["map_unknown", "问号"], ["map_rest", "休息处"], ["map_shop", "商店"], ["map_chest", "宝箱"]]
+  const leg = [["map_monster", "Monster"], ["map_elite", "Elite"], ["map_unknown", "Unknown"], ["map_rest", "Rest site"], ["map_shop", "Shop"], ["map_chest", "Chest"]]
     .map(([f, t]) => `<span>${img(asset("ui", f))}${t}</span>`).join("");
-  return `<div class="legend">${leg}<span>· 实心金圈：当前位置　虚线金圈：这一步要去的节点　实线：走过的路</span></div>
+  return `<div class="legend">${leg}<span>· Solid gold ring: current position; dashed gold ring: node this step goes to; solid line: path taken</span></div>
     <div class="mapbox" id="mapbox"><svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">${svg}</svg></div>`;
 }
 
-// ---------- 战斗外：把选项画出来（卡牌奖励、商店、选牌、宝箱等）
+// ---------- out of combat: draw the options (card rewards, shop, card selection, chests etc.)
 function offersView(st, pmap) {
   if (st.shop) return shopView(st, pmap);
   return candsView(st, pmap, st.c.map((_, k) => k));
 }
 
-// 画一组候选（下标 ks）：卡牌一排，其余（遗物、药水、文字选项）一排
-function candsView(st, pmap, ks, otherTitle = "其他选项") {
+// draw a set of candidates (indices ks): cards in one row, everything else (relics, potions, text options) in another
+function candsView(st, pmap, ks, otherTitle = "Other options") {
   const cards = [], tiles = [];
   ks.forEach(k => {
     const c = st.c[k], [kind, A] = c, p = pmap[k] || 0, ch = k === st.a ? "chosen" : "";
     if (A && A[0] === T.CARD) cards.push(cardTile(A[1], A[3], { cls: ch, prob: p }));
     else if (A && (A[0] === T.RELIC || A[0] === T.POTION)) {
       const dir = A[0] === T.RELIC ? "relic" : "potion";
-      const note = kind === 14 ? `${c[4]} 金` : kind === 4 ? "丢弃" : kind === 16 ? "宝箱遗物" : kind === 10 ? "奖励" : "";
+      const note = kind === 14 ? `${c[4]} gold` : kind === 4 ? "discard" : kind === 16 ? "chest relic" : kind === 10 ? "reward" : "";
       tiles.push(`<div class="tile ${ch}" title="${esc(descOf(A[1]))}">${img(asset(dir, entry(A[1])))}<div><div class="t">${esc(nm(A[1]))}</div><div class="d">${note}</div></div><span class="prob">${pct(p)}</span></div>`);
     } else tiles.push(`<div class="tile ${ch}"><div class="t">${candText(c, st)}</div><span class="prob">${pct(p)}</span></div>`);
   });
@@ -496,15 +496,15 @@ function candsView(st, pmap, ks, otherTitle = "其他选项") {
     + (tiles.length ? `${cards.length ? `<h4>${otherTitle}</h4>` : ""}<div class="offers">${tiles.join("")}</div>` : "");
 }
 
-// 商店：整个货架画一次（引擎附加信息，2026-10-26 起的回放才有）。能买的标模型概率、选中的高亮；
-// 买不了的变灰并写原因（差多少金、药水栏满、已售出、删牌已用）；离开、丢药水等不在货架上的选项放在“其他选项”
+// Shop: draw the whole shelf once (engine extra info, only in newer replays). Buyable items show the model probability, the chosen one is highlighted;
+// unbuyable items are greyed out with a reason (gold short, potion slots full, sold out, removal used); options not on the shelf (leave, discard potion etc.) go under "other options"
 function shopView(st, pmap) {
   const sh = st.shop, used = new Set();
   const isGoods = A => A && (A[0] === T.CARD || A[0] === T.RELIC || A[0] === T.POTION);
   const match = x => st.c.findIndex((c, k) => !used.has(k) && c[0] === 14 && c[4] === x[2] && (x[0] === 3 ? !isGoods(c[1]) : isGoods(c[1]) && c[1][1] === x[1]));
   const why = ([k, id, cost, stock, gold, upg, usedRm]) =>
-    !stock ? "已售出" : (k === 3 && usedRm) ? "本店已用" : (k === 2 && sh.full) ? "药水栏满" : !gold ? `差 ${cost - sh.g} 金` : "";
-  const groups = [[0, "卡牌"], [1, "遗物"], [2, "药水"], [3, "服务"]].map(([kind, title]) => {
+    !stock ? "sold out" : (k === 3 && usedRm) ? "already used here" : (k === 2 && sh.full) ? "potion slots full" : !gold ? `${cost - sh.g} gold short` : "";
+  const groups = [[0, "Cards"], [1, "Relics"], [2, "Potions"], [3, "Services"]].map(([kind, title]) => {
     const its = sh.it.filter(x => x[0] === kind);
     if (!its.length) return "";
     const body = its.map(x => {
@@ -512,37 +512,37 @@ function shopView(st, pmap) {
       if (ci >= 0) used.add(ci);
       const off = w ? "off" : "", ch = ci >= 0 && ci === st.a ? "chosen" : "", p = ci >= 0 ? (pmap[ci] || 0) : null;
       const prob = p != null ? `<span class="prob">${pct(p)}</span>` : "";
-      const tag = `<span class="price ${off}">${cost} 金${w ? " · " + w : ""}</span>`;
+      const tag = `<span class="price ${off}">${cost} gold${w ? " · " + w : ""}</span>`;
       if (k === 0) return `<div class="shelf-item ${off}">${cardTile(id, upg, { cls: ch, prob: p })}${tag}</div>`;
-      if (k === 3) return `<div class="shelf-item ${off}"><div class="tile ${ch}"><div class="t">删牌服务</div>${prob}</div>${tag}</div>`;
+      if (k === 3) return `<div class="shelf-item ${off}"><div class="tile ${ch}"><div class="t">Card removal</div>${prob}</div>${tag}</div>`;
       const dir = k === 1 ? "relic" : "potion";
       return `<div class="shelf-item ${off}"><div class="tile ${ch}" title="${esc(descOf(id))}">${img(asset(dir, entry(id)))}<div class="t">${esc(nm(id))}</div>${prob}</div>${tag}</div>`;
     }).join("");
     return `<div class="shelf-group"><div class="meta">${title}</div><div class="offers">${body}</div></div>`;
   }).join("");
   const rest = st.c.map((_, k) => k).filter(k => !used.has(k));
-  return `<div class="meta">金币 ${sh.g}${sh.full ? " · 药水栏已满" : ""}；灰色的买不了</div>${groups}`
-    + (rest.length ? `<h4>其他选项</h4>${candsView(st, pmap, rest)}` : "");
+  return `<div class="meta">Gold ${sh.g}${sh.full ? " · potion slots full" : ""}; greyed items cannot be bought</div>${groups}`
+    + (rest.length ? `<h4>Other options</h4>${candsView(st, pmap, rest)}` : "");
 }
 
-// ---------- 渲染
+// ---------- render
 function render() {
   if (!rep) return;
   const st = rep.steps[i], g = st.g, c = st.c[st.a];
   $("slider").value = i;
-  $("count").textContent = `第 ${i + 1} / ${rep.steps.length} 步`;
+  $("count").textContent = `Step ${i + 1} / ${rep.steps.length}`;
   const cf = curFloor();
   document.querySelectorAll(".floor").forEach((el, k) => el.classList.toggle("cur", k === cf));
   const fe = document.querySelectorAll(".floor")[cf]; if (fe) fe.scrollIntoView({ block: "nearest" });
   const pmap = {}; (st.pr || []).forEach(([k, p]) => { pmap[k] = p; });
 
   let h = `<div class="topbar">
-    <span class="stat" title="生命">${img(asset("ui", "top_bar_heart"))}${g[2]} / ${g[3]}</span>
-    <span class="stat" title="金币">${img(asset("ui", "top_bar_gold"))}${g[4]}</span>
-    <span class="stat" title="层数">${img(asset("ui", "top_bar_floor"))}第 ${g[0] + 1} 幕 · 第 ${g[1]} 层</span>
-    <span class="icons" title="药水">${(st.pot || []).map(([id]) => potionIcon(id)).join("") || '<span class="meta">无药水</span>'}</span></div>
+    <span class="stat" title="HP">${img(asset("ui", "top_bar_heart"))}${g[2]} / ${g[3]}</span>
+    <span class="stat" title="Gold">${img(asset("ui", "top_bar_gold"))}${g[4]}</span>
+    <span class="stat" title="Floor">${img(asset("ui", "top_bar_floor"))}Act ${g[0] + 1} · Floor ${g[1]}</span>
+    <span class="icons" title="Potions">${(st.pot || []).map(([id]) => potionIcon(id)).join("") || '<span class="meta">No potions</span>'}</span></div>
     <div class="icons relics">${(st.rel || []).map(([id, n]) => relicIcon(id, n)).join("")}</div>
-    <div class="banner"><span class="meta">${DK[st.d] || "决策"}</span><span class="what">${c ? candText(c, st) : ""}</span><span class="p">模型概率 ${pct(pmap[st.a] || 0)}</span>
+    <div class="banner"><span class="meta">${DK[st.d] || "Decision"}</span><span class="what">${c ? candText(c, st) : ""}</span><span class="p">Model prob ${pct(pmap[st.a] || 0)}</span>
     ${flagsAt[i].map(f => `<span class="flag ${f.weak ? "weak" : ""}">${f.weak ? "?" : "⚑"} ${esc(f.t)}</span>`).join("")}</div>`;
 
   if (g[8]) {
@@ -550,40 +550,40 @@ function render() {
     h += `<div class="enemies">${st.en.map(e => {
       const [dmg, hits, f] = e.it;
       const ic = f[0] ? "intent_attack_" + Math.min(5, 1 + Math.floor(dmg * Math.max(1, hits) / 10)) : f[3] ? "intent_defend" : f[1] ? "intent_buff" : f[2] ? "intent_debuff" : f[4] ? "intent_heal" : f[5] ? "intent_sleep" : "intent_unknown";
-      const extra = ["", "增益", "减益", "防御", "治疗/召唤", "眩晕/睡眠", "其他"].filter((t, k) => k && f[k] && !(ic === "intent_defend" && k === 3));
+      const extra = ["", "buff", "debuff", "defend", "heal/summon", "stun/sleep", "other"].filter((t, k) => k && f[k] && !(ic === "intent_defend" && k === 3));
       const by = {};
       e.mv.forEach(([id, step, p, d, n]) => { (by[step] = by[step] || []).push(esc(nm(id)) + (d ? ` <b>${d}${n > 1 ? "×" + n : ""}</b>` : "") + (p < 1 ? ` ${Math.round(p * 100)}%` : "")); });
-      const moves = Object.keys(by).map(s => (s == 0 ? "本回合：" : `之后第 ${s} 招：`) + by[s].join(" / ")).join("<br>");
+      const moves = Object.keys(by).map(s => (s == 0 ? "This turn: " : `Move +${s}: `) + by[s].join(" / ")).join("<br>");
       return `<div class="enemy ${e.al ? "" : "dead"} ${tgt && tgt[1] === e.n && tgt[3] === e.s ? "target" : ""}">
         <div class="nm">${esc(nm(e.n))}</div>${vital(e.hp, e.m, e.b, true)}
-        <div class="intent">${img(asset("intents", ic), "意图")}${f[0] ? `<span class="dmg">${dmg}${hits > 1 ? " × " + hits : ""}</span>${hits > 1 ? `<span class="meta">共 ${dmg * hits}</span>` : ""}` : ""}<span class="meta">${extra.join("、")}</span></div>
+        <div class="intent">${img(asset("intents", ic), "Intent")}${f[0] ? `<span class="dmg">${dmg}${hits > 1 ? " × " + hits : ""}</span>${hits > 1 ? `<span class="meta">total ${dmg * hits}</span>` : ""}` : ""}<span class="meta">${extra.join("、")}</span></div>
         <div class="moves">${moves}</div>${powerIcons(e.p, nm(e.n))}</div>`;
     }).join("")}</div>`;
     const pl = st.pl || { hp: g[2], m: g[3], b: 0, p: [] };
     const orbs = [];
     for (let k = 0; k < st.os; k++) {
       const o = st.orb[k];
-      orbs.push(o ? `<div class="orb" title="${esc(descOf(o[0]))}"><div class="on" style="color:${ORB_COLOR[nm(o[0])] || "#ccc"}"></div><b>${esc(nm(o[0]))}</b><br>被动 ${o[1]} · 激发 ${o[2]}</div>` : `<div class="orb empty">空球位</div>`);
+      orbs.push(o ? `<div class="orb" title="${esc(descOf(o[0]))}"><div class="on" style="color:${ORB_COLOR[nm(o[0])] || "#ccc"}"></div><b>${esc(nm(o[0]))}</b><br>Passive ${o[1]} · Evoke ${o[2]}</div>` : `<div class="orb empty">Empty slot</div>`);
     }
-    h += `<div class="player"><div><div class="nm">故障机器人 <span class="meta">第 ${g[7]} 回合</span></div>${vital(pl.hp, pl.m, pl.b, true)}${powerIcons(pl.p, "你")}</div>
-      <div class="energy" title="能量 ${g[5]}/${g[6]}">${img(asset("ui", "energy_defect"), "能量")}<b>${g[5]}/${g[6]}</b></div><div class="orbs">${orbs.join("")}</div></div>`;
+    h += `<div class="player"><div><div class="nm">Defect <span class="meta">Turn ${g[7]}</span></div>${vital(pl.hp, pl.m, pl.b, true)}${powerIcons(pl.p, "you")}</div>
+      <div class="energy" title="Energy ${g[5]}/${g[6]}">${img(asset("ui", "energy_defect"), "Energy")}<b>${g[5]}/${g[6]}</b></div><div class="orbs">${orbs.join("")}</div></div>`;
     const played = c && c[0] === 2 ? c[1] : null;
     let marked = false;
-    h += `<h4>手牌</h4><div class="hand">${(st.hand || []).map(([id, upg, cost, ok, dmg, blk]) => {
+    h += `<h4>Hand</h4><div class="hand">${(st.hand || []).map(([id, upg, cost, ok, dmg, blk]) => {
       const is = played && !marked && id === played[1] && upg === played[3]; if (is) marked = true;
-      return cardTile(id, upg, { cost, dmg, blk, cls: (ok ? "" : "no ") + (is ? "played" : "") }); }).join("") || '<span class="meta">（空）</span>'}</div>`;
+      return cardTile(id, upg, { cost, dmg, blk, cls: (ok ? "" : "no ") + (is ? "played" : "") }); }).join("") || '<span class="meta">(empty)</span>'}</div>`;
     const list = cs => { const m = {}; cs.forEach(([id, u]) => { const s = nm(id) + up(u); m[s] = (m[s] || 0) + 1; }); return Object.entries(m).map(([s, n]) => s + (n > 1 ? " ×" + n : "")).join("\n"); };
-    h += `<div class="piles"><span>抽牌堆 ${st.draw}</span><span title="${esc(list(st.disc || []))}">弃牌堆 ${(st.disc || []).length}</span><span title="${esc(list(st.exh || []))}">消耗堆 ${(st.exh || []).length}</span></div>`;
+    h += `<div class="piles"><span>Draw ${st.draw}</span><span title="${esc(list(st.disc || []))}">Discard ${(st.disc || []).length}</span><span title="${esc(list(st.exh || []))}">Exhaust ${(st.exh || []).length}</span></div>`;
   } else if (st.map) {
     h += mapView(st);
   } else {
-    if (st.sel) h += `<h4>选牌：${SEL[st.sel[0]] || (st.sel[4] ? nm(st.sel[4]) + " 要求选牌" : "选择")} · 最少 ${st.sel[1]} 张，最多 ${st.sel[2]} 张，已选 ${st.sel[3]} 张</h4>`;
-    if (st.sp) h += `<h4>占卜：已揭开 ${st.sp[0]} 格，还剩 ${st.sp[1]} 次</h4>`;
+    if (st.sel) h += `<h4>Card select: ${SEL[st.sel[0]] || (st.sel[4] ? nm(st.sel[4]) + " asks for a card" : "Select")} · min ${st.sel[1]}, max ${st.sel[2]}, selected ${st.sel[3]}</h4>`;
+    if (st.sp) h += `<h4>Divination: ${st.sp[0]} cells revealed, ${st.sp[1]} tries left</h4>`;
     h += offersView(st, pmap);
     if (st.deck) {
       const cnt = {}; st.deck.forEach(([id, u]) => { const kk = id + ":" + u; cnt[kk] = (cnt[kk] || 0) + 1; });
       const keys = Object.keys(cnt).sort((a, b) => nm(+a.split(":")[0]).localeCompare(nm(+b.split(":")[0]), "zh"));
-      h += `<h4>牌组 ${st.deck.length} 张</h4><div class="offers deckwrap">${keys.map(kk => { const [id, u] = kk.split(":").map(Number); return cardTile(id, u, { count: cnt[kk] }); }).join("")}</div>`;
+      h += `<h4>Deck (${st.deck.length} cards)</h4><div class="offers deckwrap">${keys.map(kk => { const [id, u] = kk.split(":").map(Number); return cardTile(id, u, { count: cnt[kk] }); }).join("")}</div>`;
     }
   }
   $("stage").innerHTML = h;
@@ -591,29 +591,29 @@ function render() {
   if (mb) { const y = cn ? cn.getBBox().y : mb.scrollHeight; mb.scrollTop = y - mb.clientHeight / 2; }
 
   const order = st.c.map((_, k) => k).sort((a, b) => (pmap[b] || 0) - (pmap[a] || 0));
-  let d = `<div class="dk">${DK[st.d] || "决策"}</div><div class="meta">第 ${g[1]} 层 · ${st.c.length} 个选项，按模型给的概率排序</div>`;
+  let d = `<div class="dk">${DK[st.d] || "Decision"}</div><div class="meta">Floor ${g[1]} · ${st.c.length} options, sorted by model probability</div>`;
   d += order.map(k => { const p = pmap[k] || 0;
     return `<div class="cand ${k === st.a ? "ch" : ""}"><div class="bar" style="width:${(p * 100).toFixed(1)}%"></div><span class="mk">${k === st.a ? "✓" : ""}</span><span>${candText(st.c[k], st)}</span><span class="p">${pct(p)}</span></div>`; }).join("");
-  d += `<div class="hint"><kbd>←</kbd> <kbd>→</kbd> 上一步 / 下一步　<kbd>Shift</kbd>+<kbd>←</kbd><kbd>→</kbd> 上一层 / 下一层<br><kbd>空格</kbd> 播放 / 暂停　<kbd>F</kbd> 下一个值得复查的决策<br>⚑ 明显值得复查；? 模型拿不准。都只是提示，不一定是错。<br>鼠标停在卡牌、遗物、能力、药水上可看说明；卡牌奖励、商店里的描述按未升级的基础数值。</div>`;
+  d += `<div class="hint"><kbd>←</kbd> <kbd>→</kbd> previous / next step　<kbd>Shift</kbd>+<kbd>←</kbd><kbd>→</kbd> previous / next floor<br><kbd>Space</kbd> play / pause　<kbd>F</kbd> next decision worth reviewing<br>⚑ clearly worth reviewing; ? model unsure. Hints only, not necessarily mistakes.<br>Hover cards, relics, powers and potions for descriptions; card reward and shop descriptions use base (unupgraded) values.</div>`;
   $("decision").innerHTML = d;
 }
 
-// ---------- 载入与控制
+// ---------- loading and controls
 window.REPLAY_LOADED = (id, head, steps) => {
   rep = { id, head, steps };
   flagsAt = steps.map((s, k) => flagsOf(s, k, steps));
   rep.floors = buildFloors();
   let lastAct = -1;
   $("floors").innerHTML = rep.floors.map((f, k) => {
-    const sep = f.act !== lastAct ? `<div class="actsep">第 ${f.act + 1} 幕</div>` : ""; lastAct = f.act;
-    return sep + `<div class="floor" data-k="${k}" title="进入这一层时生命 ${f.hp}/${f.m}"><span class="no">${f.floor}</span>${img(asset("ui", f.icon)).replace("<img ", f.icon.startsWith("ancient") ? '<img class="tint" ' : "<img ")}<span class="nm">${esc(f.name)}</span>
+    const sep = f.act !== lastAct ? `<div class="actsep">Act ${f.act + 1}</div>` : ""; lastAct = f.act;
+    return sep + `<div class="floor" data-k="${k}" title="HP on entering this floor ${f.hp}/${f.m}"><span class="no">${f.floor}</span>${img(asset("ui", f.icon)).replace("<img ", f.icon.startsWith("ancient") ? '<img class="tint" ' : "<img ")}<span class="nm">${esc(f.name)}</span>
       <span class="side">${f.flags ? `<span class="fl">⚑${f.flags}</span>` : ""}${f.weak ? `<span class="fl weak">?${f.weak}</span>` : ""}<span>♥${f.hp}</span></span></div>`; }).join("");
   document.querySelectorAll(".floor").forEach(el => el.onclick = () => go(rep.floors[+el.dataset.k].start));
   $("slider").max = steps.length - 1;
-  $("info").innerHTML = `<span class="badge ${head.win ? "win" : "lose"}">${head.win ? "通关" : "第 " + head.floor + " 层结束"}</span> 版本 ${head.version} · 种子 ${esc(head.seed)} · ${steps.length} 步 · ${new Date(head.time * 1000).toLocaleString("zh-CN")}`;
+  $("info").innerHTML = `<span class="badge ${head.win ? "win" : "lose"}">${head.win ? "Win" : "Ended on floor " + head.floor}</span> version ${head.version} · seed ${esc(head.seed)} · ${steps.length} steps · ${new Date(head.time * 1000).toLocaleString()}`;
   go(pendingStep != null ? pendingStep : 0); pendingStep = null;
 };
-// 网址末尾 #局名@步数（步数从 1 起，与界面上“第 N 步”一致）直接打开那一局的那一步；翻步时网址跟着变，便于把某一步发给别人看
+// A URL ending in #game@step (step from 1, matching "step N" in the UI) opens that step of that game directly; the URL follows as you step, so a step can be shared
 let pendingStep = null;
 function fromHash() {
   const m = decodeURIComponent(location.hash.slice(1)).match(/^([^@]+)(?:@(\d+))?$/);
@@ -625,9 +625,9 @@ function fromHash() {
 window.addEventListener("hashchange", fromHash);
 function load(id) {
   stop(); rep = null;
-  $("stage").innerHTML = '<div class="empty">加载中…</div>';
+  $("stage").innerHTML = '<div class="empty">Loading…</div>';
   const sc = document.createElement("script"); sc.src = "data/" + id + ".js";
-  sc.onerror = () => { $("stage").innerHTML = '<div class="empty">回放文件读不到</div>'; };
+  sc.onerror = () => { $("stage").innerHTML = '<div class="empty">Cannot read the replay file</div>'; };
   document.body.appendChild(sc);
 }
 function go(k) {
@@ -641,10 +641,10 @@ function floorJump(dir) {
   go(rep.floors[Math.max(0, Math.min(rep.floors.length - 1, cf + dir))].start);
 }
 function nextFlag() { const weak = $("weak").checked; for (let k = i + 1; k < flagsAt.length; k++) if (flagsAt[k].some(f => weak || !f.weak)) return go(k); }
-function stop() { clearInterval(timer); timer = null; $("b-play").textContent = "▶ 播放"; }
+function stop() { clearInterval(timer); timer = null; $("b-play").textContent = "▶ Play"; }
 function play() {
   if (timer) return stop();
-  $("b-play").textContent = "⏸ 暂停";
+  $("b-play").textContent = "⏸ Pause";
   timer = setInterval(() => { if (!rep || i >= rep.steps.length - 1) return stop(); go(i + 1); }, +$("speed").value);
 }
 $("b-first").onclick = () => go(0); $("b-prev").onclick = () => go(i - 1); $("b-next").onclick = () => go(i + 1);
@@ -664,9 +664,9 @@ document.addEventListener("keydown", e => {
   else if (e.key === "End" && rep) go(rep.steps.length - 1);
   else if (e.key === "f" || e.key === "F") nextFlag();
 });
-$("pick").innerHTML = R.map(r => `<option value="${esc(r.id)}">${r.win ? "🏆 通关" : "第 " + r.floor + " 层"} · v${r.version} · ${esc(r.seed)}</option>`).join("");
+$("pick").innerHTML = R.map(r => `<option value="${esc(r.id)}">${r.win ? "🏆 Win" : "Floor " + r.floor} · v${r.version} · ${esc(r.seed)}</option>`).join("");
 $("pick").onchange = () => load($("pick").value);
-if (fromHash()) {} else if (R.length) load(R[0].id); else $("stage").innerHTML = '<div class="empty">还没有回放。评测里出现通关的局后，运行 python3 tools/replay_viewer.py 拉取并重新生成。</div>';
+if (fromHash()) {} else if (R.length) load(R[0].id); else $("stage").innerHTML = '<div class="empty">No replays yet. Once an evaluation produces a winning run, run python3 tools/replay_viewer.py to pull and rebuild.</div>';
 </script>
 </body>
 </html>

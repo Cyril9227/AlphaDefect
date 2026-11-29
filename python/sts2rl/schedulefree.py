@@ -1,14 +1,14 @@
-"""免调度 Adam（Schedule-Free，Defazio 等 2024，“The Road Less Scheduled”；照 facebookresearch/schedule_free 的
-AdamWScheduleFreeReference 写，不做权重衰减）。2026-11-15 用户：“关于 muon 的平均，既然没人验证过，那我们来验证，不过先验证 adam 那一块”。
+"""Schedule-Free Adam (Defazio et al. 2024, "The Road Less Scheduled"; follows AdamWScheduleFreeReference in facebookresearch/schedule_free,
+without weight decay). Added 2026-11-15 to validate schedule-free averaging on Adam before Muon.
 
-三组参数：z 是用固定学习率更新的基础迭代（state["z"]），x 是 z 的加权平均（评测、发布用），y = (1−β1)·z + β1·x 是算梯度的点。
-模型参数里存的始终是 y，学习端的前向、反向都在 y 上做；x = (y − (1−β1)·z) / β1 只在导出时算（x_state），不来回切换参数。
-每步（k 从 0 起）：
-    lr_k = lr × 预热系数；权重 c_k = lr_max^weight_lr_power × (k+1)^r，ckp1 = c_k / Σc
-    v ← β2·v + (1−β2)·g²；ĝ = g / (√(v / (1 − β2^n)) + eps)，n 是这个参数自己的更新次数（从 Adam 接过来的二阶矩 n 记为很大，不再修正；
-    新建的参数从 0 起照常修正，免得头几步 v 太小、步子过大）
+Three parameter sets: z is the base iterate updated with a fixed lr (state["z"]), x is the weighted average of z (for eval and release), y = (1−β1)·z + β1·x is where gradients are taken.
+Model parameters always hold y, and the learner's forward/backward runs on y; x = (y − (1−β1)·z) / β1 is computed only on export (x_state), with no parameter swapping.
+Each step (k from 0):
+    lr_k = lr x warmup factor; weight c_k = lr_max^weight_lr_power x (k+1)^r, ckp1 = c_k / Σc
+    v <- β2·v + (1−β2)·g²; ĝ = g / (√(v / (1 − β2^n)) + eps), n = this parameter's own update count (second moments taken over from Adam get a huge n, i.e. no correction;
+    new parameters start at 0 and are corrected as usual, so early steps are not too large while v is small)
     y ← (1−ckp1)·y + ckp1·z；y ← y + lr_k·(β1·(1−ckp1) − 1)·ĝ；z ← z − lr_k·ĝ
-没有梯度的参数跳过、不建状态（Muon 管的二维权重：guarded_step 先由 Muon 更新，再把它们的 grad 清掉），导出时照原值。
+Parameters without grads are skipped and get no state (Muon-managed 2D weights: guarded_step updates them with Muon first, then clears their grads); exported as-is.
 """
 from __future__ import annotations
 
@@ -54,11 +54,11 @@ class AdamScheduleFree(torch.optim.Optimizer):
             g["k"] = k + 1
         return loss
 
-    # ---- 导出与互转
+    # ---- Export and conversion
 
     @torch.no_grad()
     def x_of(self, p: torch.Tensor) -> torch.Tensor:
-        """参数 p 的平均点 x；免调度没更新过的（Muon 管的、切过来之后还没有梯度的）就是 p 本身。"""
+        """Average x of parameter p; p itself if never updated by schedule-free (Muon-managed, or no grad since switching)."""
         st = self.state.get(p)
         if not st or "z" not in st or not st.get("sf_steps"):
             return p.detach()
@@ -67,15 +67,15 @@ class AdamScheduleFree(torch.optim.Optimizer):
 
     @torch.no_grad()
     def x_state(self, net: torch.nn.Module) -> dict[str, torch.Tensor]:
-        """整个网络的状态字典，参数换成平均点 x（缓冲区照原值），放在 CPU 上：存检查点、做测试用。"""
+        """State dict of the whole network with parameters replaced by the average x (buffers as-is), on CPU: for checkpoints and tests."""
         named = dict(net.named_parameters())
         return {k: (self.x_of(named[k]).to(v.dtype) if k in named else v).detach().cpu() for k, v in net.state_dict().items()}
 
     @torch.no_grad()
     def restart_average(self) -> int:
-        """从当前平均点重新开始平均（config.sf_restart，愚者决策记录第 19 条）：参数（y）与 z 都换成 x，累计权重清零、lr_max 重记，
-        下一步的平均系数是 1（x 就是新的 z），之后 x 只平均这以后的 z。步数 k 与各参数的 sf_steps、n 照留（不再预热、不再做偏差修正），二阶矩照留。
-        返回处理的参数个数。"""
+        """Restart averaging from the current average (config.sf_restart, Fool decision record 19): params (y) and z become x, accumulated weight reset, lr_max re-recorded;
+        the next averaging coefficient is 1 (x is the new z), after which x averages only later z. Step k and per-param sf_steps and n are kept (no new warmup or bias correction), second moments kept.
+        Returns the number of params processed."""
         n = 0
         for g in self.param_groups:
             beta1 = g["betas"][0]
@@ -91,7 +91,7 @@ class AdamScheduleFree(torch.optim.Optimizer):
         return n
 
     def adam_state_dict(self) -> dict:
-        """换回普通 Adam 时能直接载入的状态（一阶矩为 0、二阶矩照搬、步数为 k）：免调度分支的检查点也能交回主线续训。"""
+        """State loadable by plain Adam when switching back (first moment 0, second moment copied, step k): checkpoints from the schedule-free branch can go back to mainline training."""
         sd = self.state_dict()
         state = {}
         for i, st in sd["state"].items():
@@ -105,8 +105,8 @@ class AdamScheduleFree(torch.optim.Optimizer):
     @classmethod
     def from_adam(cls, adam: torch.optim.Optimizer, lr: float, betas=(0.9, 0.999), warmup_steps: int = 0, r: float = 0.0,
                   weight_lr_power: float = 2.0, sf_state: dict | None = None, exclude: set[int] | None = None) -> tuple["AdamScheduleFree", str]:
-        """按 Adam 的参数组建免调度 Adam。sf_state（免调度分支自己的检查点）在就接着它；否则 z 从当前参数起，二阶矩接着 Adam 的
-        （已经收敛，不再做偏差修正），从零累计平均。exclude 为另由别的优化器更新的参数编号（Muon 管的二维权重），不建状态。返回 (优化器, 说明)。"""
+        """Build schedule-free Adam from Adam's param groups. Continue from sf_state (the schedule-free branch's own checkpoint) if present; otherwise z starts from current params, second moments continue from Adam's
+        (already converged, no bias correction), and averaging accumulates from zero. exclude = param ids updated by another optimizer (Muon's 2D weights), no state for them. Returns (optimizer, message)."""
         eps = adam.param_groups[0].get("eps", 1e-5)
         sf = cls([{"params": g["params"]} for g in adam.param_groups], lr=lr, betas=betas, eps=eps, warmup_steps=warmup_steps, r=r,
                  weight_lr_power=weight_lr_power)
@@ -115,7 +115,7 @@ class AdamScheduleFree(torch.optim.Optimizer):
             for g in sf.param_groups:
                 g["lr"], g["warmup_steps"] = lr, int(warmup_steps)
             n = sum(1 for st in sf.state.values() if "z" in st)
-            return sf, f"接着检查点里的免调度状态（{n} 个参数，已走 {sf.param_groups[0]['k']} 步）"
+            return sf, f"resuming schedule-free state from checkpoint ({n} params, {sf.param_groups[0]['k']} steps taken)"
         n = 0
         for g in sf.param_groups:
             for p in g["params"]:
@@ -123,4 +123,4 @@ class AdamScheduleFree(torch.optim.Optimizer):
                 if v is not None and v.shape == p.shape and id(p) not in (exclude or set()):
                     sf.state[p] = {"z": p.detach().clone(), "exp_avg_sq": v.detach().clone(), "n": 100_000}
                     n += 1
-        return sf, f"从 Adam 切过来：z 从当前参数起，二阶矩接着 Adam 的 {n} 个，平均从零累计"
+        return sf, f"switched from Adam: z from current params, second moments continued from Adam for {n}, averaging from zero"

@@ -1,7 +1,7 @@
-"""游戏版本与按版本分的路径（版本只写在 engine/game_version.txt，引擎模块与游戏更新适配.md 第五节）。
+"""Game version and per-version paths (the version lives only in engine/game_version.txt; see section 5 of 引擎模块与游戏更新适配.md).
 
-游戏更新时改那一个文件；内容目录 engine/catalog/<版本>/、游戏文件 ~/.local/share/sls2/game/<版本>/ 都按它找。
-文件不在（只部署了 python/ 的机器）时退回 v0.111.0，不让训练因为缺一个文本文件起不来。
+On a game update change that one file; the content dir engine/catalog/<version>/ and game files ~/.local/share/sls2/game/<version>/ are found from it.
+If the file is missing (machines with only python/ deployed) fall back to v0.111.0, so training does not fail over one missing text file.
 """
 from __future__ import annotations
 
@@ -23,15 +23,15 @@ GAME_VERSION = game_version()
 
 
 def catalog_path(version: str | None = None) -> Path:
-    """内容目录 engine/catalog/<版本>/catalog.json。"""
+    """Content catalog engine/catalog/<version>/catalog.json."""
     return REPO / "engine" / "catalog" / (version or GAME_VERSION) / "catalog.json"
 
 
 def game_dir(version: str | None = None) -> Path:
-    """游戏程序集与资源（从安装目录复制，不入库）。"""
+    """Game assemblies and resources (copied from the install dir, not committed)."""
     return Path.home() / ".local/share/sls2/game" / (version or GAME_VERSION)
 
 
 def localization_dir(lang: str = "zhs", version: str | None = None) -> Path:
-    """游戏自带的本地化文本（res/localization/<语言>）。"""
+    """The game's bundled localization text (res/localization/<language>)."""
     return game_dir(version) / "res" / "localization" / lang

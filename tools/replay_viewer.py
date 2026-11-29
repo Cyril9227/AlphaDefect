@@ -1,11 +1,11 @@
-"""对局回放播放器的生成：从主线所在的租用机（lines.json 的 main，默认 A）拉回评测存下的回放（通关的局），连同中文名表一起生成一个本地网页。
+"""Builds the replay player: pulls evaluation replays (won games) from the rented machine running the main line (main in lines.json, default A) and generates a local web page with the Chinese name table.
 
-  python3 tools/replay_viewer.py              # 拉取并生成：Windows 原目录下的 回放/（双击 index.html 打开）与看板公开副本的 replay/
-  python3 tools/replay_viewer.py --no-pull --src 目录 --out 目录
+  python3 tools/replay_viewer.py              # pull and build: 回放/ under the Windows directory (open index.html) and replay/ in the dashboard's public copy
+  python3 tools/replay_viewer.py --no-pull --src DIR --out DIR
 
-名字和描述取自本机游戏文件的中文本地化，美术取自本机的游戏资源包（都不进仓库）。看板公开副本里的那一份随看板推到
-香港服务器（2026-10-26 用户决定：回放页带美术和中文名直接放上去，链接不对外公开，只为在手机上看）。
-网页不联网：回放数据写成 .js 文件，用 <script> 加载，本机直接用浏览器打开文件即可。
+Names and descriptions come from the Chinese localization of the local game files, art from the local game pack (neither is committed). The copy in the dashboard's public mirror is pushed with the dashboard
+to the remote server (unlisted link, for viewing on a phone).
+The page works offline: replay data is written as .js files loaded with <script>, so opening the file in a browser is enough.
 """
 from __future__ import annotations
 
@@ -28,9 +28,9 @@ _game_dir = Path(os.environ.get("STS2_GAME_DIR") or (
 LOC = _game_dir / "res/localization"
 LOCAL = HOME / ".local/share/sls2/runs/remote/replays"
 OUT = Path("/mnt/c/主存储文件/脚本开发/sls2/回放")
-PUBLIC = HOME / ".local/share/sls2/runs/remote/public/replay"     # 看板公开副本的子页面，由 tools/remote/publish_replay.sh 推到香港服务器
-KEEP = 300      # 播放器里保留最新的多少局
-PULL_N = 2 * KEEP   # 每台、每个回放目录只拉最新的这么多局（pull_recent）
+PUBLIC = HOME / ".local/share/sls2/runs/remote/public/replay"     # dashboard public-copy subpage, pushed to the server by tools/remote/publish_replay.sh
+KEEP = 300      # how many of the latest games the player keeps
+PULL_N = 2 * KEEP   # pull only this many latest games per machine and replay directory (pull_recent)
 
 
 def load_loc(lang: str) -> dict[str, dict]:
@@ -39,16 +39,16 @@ def load_loc(lang: str) -> dict[str, dict]:
 
 
 def clean(text: str | None) -> str:
-    """去掉富文本标记（[gold]…[/gold] 等）；变量占位与条件文本原样保留，由播放器按游戏的格式语法代入。"""
+    """Strip rich-text markup ([gold]...[/gold] etc.); variable placeholders and conditional text are kept for the player to substitute with the game's format syntax."""
     if not text:
         return ""
     return re.sub(r"\[/?[a-zA-Z_]+[^\]]*\]", "", text).strip()
 
 
 def names(vocab: list[str]) -> list[list]:
-    """词表编号 → [名字, 描述, 标签, 数值]。找不到中文的用英文，再找不到用键本身。
-    标签：卡牌为“类型|稀有度”（Attack、Skill、Power、Curse、Status…），能力为 Buff / Debuff；数值为卡牌的基础数值（描述里的占位）；
-    之后是键名和卡牌的基础费用（X 费为 −1）。"""
+    """Vocab index -> [name, description, tags, values]. Falls back to English when there is no Chinese, then to the key itself.
+    Tags: "type|rarity" for cards (Attack, Skill, Power, Curse, Status...), Buff / Debuff for powers; values are the card's base values (description placeholders);
+    then the key name and the card's base cost (-1 for X cost)."""
     zh, en = load_loc("zhs"), load_loc("eng")
     cat_doc = json.loads((REPO / "engine/catalog/v0.111.0/catalog.json").read_text(encoding="utf-8"))
     ents = {e["key"]: e for e in cat_doc["entities"]}
@@ -64,17 +64,17 @@ def names(vocab: list[str]) -> list[list]:
             table = {"CARD": "cards", "RELIC": "relics", "POTION": "potions", "POWER": "powers", "ORB": "orbs", "ENCHANTMENT": "enchantments",
                      "AFFLICTION": "afflictions", "ENCOUNTER": "encounters", "CHARACTER": "characters"}.get(cat)
             if cat == "MONSTER":
-                # 分节的怪物（DECIMILLIPEDE_SEGMENT_FRONT 等）共用一个名字
+                # segmented monsters (DECIMILLIPEDE_SEGMENT_FRONT etc.) share one name
                 name = get("monsters", f"{entry}.name") or get("monsters", f"{re.sub(r'_(FRONT|BACK|MIDDLE|LEFT|RIGHT)$', '', entry)}.name")
             elif cat == "EVENT":
                 name = get("events", f"{entry}.title") or get("ancients", f"{entry}.title")
             elif table:
                 name = get(table, f"{entry}.title") or get(table, f"{entry}.name")
-                # 能力的 smartDescription 带层数占位（{Amount}），description 是不带数的版本
+                # a power's smartDescription has an amount placeholder ({Amount}); description is the version without it
                 desc = (get(table, f"{entry}.smartDescription") if cat == "POWER" else None) or get(table, f"{entry}.description")
                 if cat == "POWER" and not name:
-                    # 卡牌、药水、遗物附带的临时能力（ANTICIPATE_POWER、FLEX_POTION_POWER、HYPERBEAM_FOCUS_DOWN_POWER 等）没有单独的名字，
-                    # 用来源的名字：逐段去掉结尾再找
+                    # temporary powers attached to cards, potions and relics (ANTICIPATE_POWER, FLEX_POTION_POWER, HYPERBEAM_FOCUS_DOWN_POWER etc.) have no name of their own;
+                    # use the source's name: strip trailing segments one at a time and look again
                     parts = entry.removesuffix("_POWER").split("_")
                     for n in range(len(parts), 0, -1):
                         base = "_".join(parts[:n])
@@ -88,7 +88,7 @@ def names(vocab: list[str]) -> list[list]:
             moves = zh.get("monsters", {})
             base = re.sub(r"_?\d+$", "", mv.removesuffix("_MOVE").replace("_MOVE_", "_"))
             name = get("monsters", f"{mon}.moves.{mv.removesuffix('_MOVE')}.title") or get("monsters", f"{mon}.moves.{base}.title")
-            if not name:   # 状态机里的招式编号和本地化的键对不上时（SWING_1 对 BIG_SWING），取名字包含它的那一招
+            if not name:   # when the state machine's move ID does not match the localization key (SWING_1 vs BIG_SWING), take the move whose name contains it
                 cand = [key for key in moves if key.startswith(f"{mon}.moves.") and key.endswith(".title")
                         and (base in key or key.split(".")[2] in base)]
                 name = moves[cand[0]] if cand else {"STUN": "眩晕", "NOTHING": "无行动"}.get(base, base.replace("_", " ").title())
@@ -123,8 +123,8 @@ def names(vocab: list[str]) -> list[list]:
 
 
 def main_remote() -> tuple[str, str, str]:
-    """主线所在的租用机（~/.local/share/sls2/runs/remote/lines.json 的 main，文件不存在时为 a；主机登记见 tools/remote/hosts.json）。
-    返回 (给 rsync -e 用的 ssh 命令, 用户@主机, 远端运行目录)。主机还没登记地址（pending）时抛 RuntimeError。"""
+    """Rented machine running the main line (main in ~/.local/share/sls2/runs/remote/lines.json, a if the file is missing; hosts registered in tools/remote/hosts.json).
+    Returns (ssh command for rsync -e, user@host, remote run directory). Raises RuntimeError if the host has no address yet (pending)."""
     hosts = json.loads((REPO / "tools/remote/hosts.json").read_text(encoding="utf-8"))["hosts"]
     try:
         name = json.loads((HOME / ".local/share/sls2/runs/remote/lines.json").read_text(encoding="utf-8"))["main"]["host"]
@@ -139,8 +139,8 @@ def main_remote() -> tuple[str, str, str]:
 
 
 def pull_recent(ssh: str, addr: str, rdir: str, n: int = PULL_N) -> subprocess.CompletedProcess:
-    """只拉远端目录里最新的 n 个回放（2026-11-03 起，为省中转流量）：原来整目录 rsync，A 上 21 万个文件光清单就 8 MB，
-    每天还要下载约 5.4 万个新回放（3.7 GB），播放器却只用最新的 KEEP 局。先在远端按修改时间列出最新 n 个文件名，再 --files-from 只拉这些。"""
+    """Pull only the latest n replays from a remote directory, to save transfer: a full-directory rsync listed hundreds of thousands of files
+    and downloaded GBs a day, while the player only uses the latest KEEP games. List the newest n file names remotely by mtime, then pull only those with --files-from."""
     ls = subprocess.run(ssh.split() + [addr, f"cd {rdir} 2>/dev/null && ls -t | grep '\\.jsonl\\.gz$' | head -{n}"],
                         capture_output=True, text=True, timeout=120)
     names = [x for x in ls.stdout.splitlines() if x.endswith(".jsonl.gz") and "/" not in x]
@@ -165,7 +165,7 @@ def pull() -> None:
     r = pull_recent(ssh, addr, f"{run}/replays")
     if r.returncode not in (0, 23):
         print("Replay download failed:", r.stderr.strip()[:300])
-    # 常规评测 2026-10-29 起在协同采集机上跑（tools/remote/remote_eval.py，决策记录 198），通关的回放在那台的 defect-eval/replays/
+    # Standard evaluation runs on the helper collection machine (tools/remote/remote_eval.py); won replays are in its defect-eval/replays/
     hosts = json.loads((REPO / "tools/remote/hosts.json").read_text(encoding="utf-8"))["hosts"]
     for h in hosts.values():
         if h.get("pending") or h.get("ssh_host") in (None, "", "待填"):
@@ -176,7 +176,7 @@ def pull() -> None:
 
 
 def write_if_changed(p: Path, text: str) -> None:
-    """内容没变就不写（发布脚本按修改时间判断要推哪些文件）。"""
+    """Skip the write when content is unchanged (the publish script decides what to push by mtime)."""
     if not p.exists() or p.read_text(encoding="utf-8") != text:
         tmp = p.with_suffix(p.suffix + ".tmp")
         tmp.write_text(text, encoding="utf-8")
@@ -184,7 +184,7 @@ def write_if_changed(p: Path, text: str) -> None:
 
 
 def build(src: Path, out: Path, home: str, keep: int = KEEP) -> None:
-    """生成播放器：最新的 keep 局（按时间），其余的数据文件删掉；home 为页面上“返回看板”的链接。"""
+    """Build the player: the latest keep games (by time), deleting other data files; home is the page's "back to dashboard" link."""
     out.mkdir(parents=True, exist_ok=True)
     (out / "data").mkdir(exist_ok=True)
     vocab = (REPO / "engine/catalog/vocab.txt").read_text(encoding="utf-8").split("\n")
@@ -214,7 +214,7 @@ def build(src: Path, out: Path, home: str, keep: int = KEEP) -> None:
     write_if_changed(out / "replays.js", "window.REPLAYS=" + json.dumps(manifest, ensure_ascii=False) + ";\nwindow.HOME_URL=" + json.dumps(home) + ";\n")
     page = (REPO / "tools/replay_player.html").read_text(encoding="utf-8")
     write_if_changed(out / "index.html", page)
-    # 游戏美术（本机资源包里取，已有的跳过；需要虚拟环境里的 Pillow）
+    # game art (taken from the local game pack, existing files skipped; needs Pillow in the venv)
     r = subprocess.run([sys.executable, "-X", "utf8", str(REPO / "tools/replay_assets.py"), str(out)], capture_output=True, text=True, encoding="utf-8")
     print(r.stdout.strip() or r.stderr.strip()[-300:])
     print(f"Wrote {len(manifest)} replays to {out}")
@@ -224,7 +224,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--no-pull", action="store_true")
     ap.add_argument("--src", default=str(LOCAL))
-    ap.add_argument("--out", help="只生成到这个目录（默认生成 Windows 侧的 回放/ 和看板公开副本的 replay/ 两份）")
+    ap.add_argument("--out", help="build only into this directory (default: both 回放/ on the Windows side and replay/ in the dashboard public copy)")
     a = ap.parse_args()
     if not a.no_pull:
         pull()
@@ -232,4 +232,4 @@ if __name__ == "__main__":
         build(Path(a.src), Path(a.out), "../训练看板.html")
     else:
         build(Path(a.src), OUT, "../训练看板.html")
-        build(Path(a.src), PUBLIC, "../")     # 香港服务器上看板在站点根（/），只认 / 不认 /index.html
+        build(Path(a.src), PUBLIC, "../")     # on the server the dashboard is at the site root (/), which only accepts / and not /index.html

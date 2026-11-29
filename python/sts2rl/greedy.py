@@ -1,13 +1,13 @@
-"""按等价动作合并的贪心（第十二份外部评审，决策记录 205）。
+"""Greedy over merged equivalent actions (twelfth external review, decision record 205).
 
-策略给每个候选一个概率。手里有两张一模一样的牌时，“打这张牌”被拆成两个候选、各占一份概率：
-两张启动流程各 31.7%、结束回合 36.7%，逐候选取最大会选结束回合，而“打一张启动流程”合计 63.4%。
-训练按分布采样，同类候选被抽中的总机会就是合计概率，不受影响；只有贪心出手（评测、复测、双 Boss 卷、直播）会偏。
+The policy gives each candidate a probability. With two identical cards in hand, "play this card" is split into two candidates, each with its own share:
+two Boot Sequence at 31.7% each, End Turn 36.7%: per-candidate argmax picks End Turn, while "play a Boot Sequence" totals 63.4%.
+Training samples from the distribution, so a class's total chance is its summed probability and is unaffected; only greedy play (eval, re-tests, double-Boss runs, live play) is biased.
 
-这里把观测上完全分不出的候选并成一类：候选的类型、动作键、特征都相同；候选引用的对象 A（牌、药水等）按内容比较
-——记录类型、词表 ID、区域、附加编号、全部记录特征，以及挂在它上面的全部附加记录（附魔失效、苦痛、费用有效期、重放、副本等，
-各自的 ID 与特征）；对象 B（目标生物、地图节点等）必须是同一条记录，不按内容合并（两只一样的怪站位不同，打谁不一样）。
-合计概率最大的一类里，执行下标最小的那个候选。
+Here candidates that are indistinguishable in the observation are merged into one class: same candidate type, action key and features; object A (card, potion, etc.) is compared by content
+-- record type, vocab ID, zone, extra index, all record features, plus all attached records (disabled enchantment, affliction, cost duration, replay, copies, etc.,
+with their IDs and features); object B (target creature, map node, etc.) must be the same record, not merged by content (two identical monsters in different slots are different targets).
+Within the class with the largest total probability, the lowest-index candidate is executed.
 """
 from __future__ import annotations
 
@@ -15,14 +15,14 @@ import numpy as np
 
 
 def _content(o, j: int, kids: dict[int, list[int]]) -> tuple:
-    """记录 j 的内容键：类型、ID、区域、附加编号、全部特征，加上挂在它上面的附加记录（按内容排序）。"""
+    """Content key of record j: type, ID, zone, extra index, all features, plus attached records (sorted by content)."""
     ti, tf = o.tok_ints, o.tok_feats
     att = tuple(sorted((int(ti[k, 0]), int(ti[k, 1]), tf[k].tobytes()) for k in kids.get(j, ())))
     return (int(ti[j, 0]), int(ti[j, 1]), int(ti[j, 2]), int(ti[j, 4]), tf[j].tobytes(), att)
 
 
 def equivalence_classes(o) -> list[int]:
-    """每个候选所属的类（类号为这一类里下标最小的候选）。"""
+    """Class of each candidate (class id = the lowest candidate index in the class)."""
     n = o.num_actions
     ti = o.tok_ints
     kids: dict[int, list[int]] = {}
@@ -39,7 +39,7 @@ def equivalence_classes(o) -> list[int]:
 
 
 def merged_argmax(o, probs: np.ndarray) -> int:
-    """按类合计概率取最大的一类，返回这一类里下标最小的候选；没有重复候选时与逐候选 argmax 相同。"""
+    """Pick the class with the largest total probability and return its lowest-index candidate; identical to per-candidate argmax when there are no duplicates."""
     n = o.num_actions
     p = np.asarray(probs[:n], dtype=np.float64)
     cls = equivalence_classes(o)

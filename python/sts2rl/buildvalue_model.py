@@ -1,8 +1,8 @@
-"""构筑价值模型（2026-11-03，决策记录 252，情况二）：每到战斗外的决策，用当时的构筑估计这一局最后通关的概率。
-离线训练与检验在 tools/buildvalue.py；这里放两边共用的部分：输入编码（expand）、网络（make_model）、
-从观测直接取输入（obs_row，与回放 replay.describe 取的是同一批记录），以及采集端用的冻结估计器（Estimator）。
+"""Build value model (2026-11-03, decision record 252, case two): at each out-of-combat decision, estimate the probability of winning the run from the current build.
+Offline training and validation live in tools/buildvalue.py; this module holds the shared parts: input encoding (expand), network (make_model),
+inputs taken directly from an observation (obs_row, the same records replay.describe uses), and the frozen estimator used by actors (Estimator).
 
-输入只看构筑相关的：牌组（每张卡分升级与否：编号 × 2 + 是否升级）、遗物、药水，加幕、层、血量、上限、金币、决策类型；不看战斗里的局面。
+Inputs are build-related only: deck (each card split by upgrade: id x 2 + upgraded), relics, potions, plus act, floor, HP, max HP, gold, decision type; no in-combat state.
 """
 from __future__ import annotations
 
@@ -12,12 +12,12 @@ import torch.nn as nn
 
 from sts2env.protocol import TokenKind, Zone
 
-V = 2304                    # 词表大小（同 tools/winprob）
+V = 2304                    # vocab size (same as tools/winprob)
 N_KIND = 13
 
 
 def expand(r) -> tuple:
-    """紧凑行（幕, 层, 血量, 上限, 金币, 决策类型, 牌组, 遗物, 药水）→ 训练用的行（0, 幕, 层, 血量比例, 数值输入, 牌组, 遗物, 药水）。"""
+    """Compact row (act, floor, HP, max HP, gold, decision type, deck, relics, potions) -> training row (0, act, floor, HP fraction, numeric inputs, deck, relics, potions)."""
     act, floor, hp, mhp, gold, d, deck, rel, pot = r
     mhp = max(1, mhp)
     n_up = sum(x & 1 for x in deck)
@@ -28,9 +28,9 @@ def expand(r) -> tuple:
 
 
 def obs_row(o) -> tuple | None:
-    """一个观测 → 紧凑行；战斗中返回 None（只在战斗外的决策用）。
-    取法与 replay.describe 相同：全局记录的 g[0] 幕、g[1] 层、g[3] 金币、g[4] 血量、g[5] 上限、g[13] 是否战斗中；
-    牌组为牌组区的卡（特征 3 为升级次数），遗物、药水为己方区的遗物、药水；决策类型为 header[1]。"""
+    """One observation -> compact row; None in combat (only used for out-of-combat decisions).
+    Same extraction as replay.describe: global record g[0] act, g[1] floor, g[3] gold, g[4] HP, g[5] max HP, g[13] in combat;
+    deck = cards in the deck zone (feature 3 = upgrade count), relics/potions from the own zone; decision type = header[1]."""
     ti, tf = o.tok_ints, o.tok_feats
     kind, vid, zone = ti[:, 0], ti[:, 1], ti[:, 2]
     g = tf[int(np.argmax(kind == TokenKind.GLOBAL))]
@@ -67,7 +67,7 @@ def make_model(n_scal: int, bags: bool, d: int, hidden: int, dropout: float) -> 
 
 
 def bag_tensors(lists: list[list[int]], device) -> tuple:
-    """若干个袋子 → EmbeddingBag 的（拼接的编号、每个袋子的起点、每个袋子的件数）。"""
+    """Several bags -> EmbeddingBag inputs (concatenated ids, start offset of each bag, size of each bag)."""
     off = np.zeros(len(lists), np.int64); n = 0
     for k, l in enumerate(lists):
         off[k] = n; n += len(l)
@@ -77,7 +77,7 @@ def bag_tensors(lists: list[list[int]], device) -> tuple:
 
 
 class Estimator:
-    """冻结的构筑价值模型：紧凑行 → 通关概率。采集端用（CPU 即可：约 10 万参数，一批几十行不到 1 毫秒）。"""
+    """Frozen build value model: compact row -> win probability. Used by actors (CPU is fine: ~100k params, a batch of dozens of rows takes under 1 ms)."""
 
     def __init__(self, path: str, device="cpu"):
         blob = torch.load(path, map_location="cpu", weights_only=False)

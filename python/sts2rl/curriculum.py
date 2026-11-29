@@ -1,11 +1,11 @@
-"""战斗课程：生成 CombatSpec（技术路线 5.2 节的第 1–2 步）。
+"""Combat curriculum: generates CombatSpecs (steps 1-2 of section 5.2 of the technical roadmap).
 
-每场战斗随机抽取：幕、遭遇类别、牌组（初始牌组 + 按稀有度抽的若干张卡、随机升级、随机删去基础牌）、
-遗物、药水、开场血量。“进度”0→1 控制牌组规模和后期遭遇的比例，由训练端按表现调节。
-另有固定比例的 Boss 名额（boss_fraction），不受进度限制，牌组按“打到这一幕结尾”配，见 _boss。
-第 3 步（用整局策略实际打出的牌组和局面）：Boss 名额和各幕的普通战、精英战练习（real_fractions）优先用整局里攒下的真实快照，见 SnapshotPools；
-另有随机构筑（mix_fraction）用幕末规模的随机牌组。按进度出题只占剩下的份额。
-真实快照的 Boss 练习另有一部分用整局中途（选路线时）的快照，结果给牌组打分头当标签，见 SnapshotPools.probe。
+Each fight randomly draws: act, encounter category, deck (starter deck + cards drawn by rarity, random upgrades, random removal of basic cards),
+relics, potions, starting HP. "Progress" 0->1 controls deck size and the share of later encounters, adjusted by the trainer based on performance.
+A fixed share of Boss slots (boss_fraction) ignores progress, with decks sized "as at the end of the act"; see _boss.
+Step 3 (decks and states actually reached by the full-run policy): Boss slots and per-act normal/elite practice (real_fractions) prefer real snapshots saved from full runs; see SnapshotPools.
+Random builds (mix_fraction) use random end-of-act-size decks. Progress-based fights only fill the remaining share.
+Some real-snapshot Boss practice uses mid-run (route-choice) snapshots, whose results label the deck-scoring head; see SnapshotPools.probe.
 """
 from __future__ import annotations
 
@@ -16,17 +16,17 @@ import numpy as np
 
 from .catalog import Catalog
 
-# 各角色的初始牌组（游戏 CharacterModel.StartingDeck，v0.111.0）
+# Starter deck per character (game CharacterModel.StartingDeck, v0.111.0)
 STARTING_DECK = {
     "DEFECT": ["STRIKE_DEFECT"] * 4 + ["DEFEND_DEFECT"] * 4 + ["ZAP", "DUALCAST"],
     "REGENT": ["STRIKE_REGENT"] * 4 + ["DEFEND_REGENT"] * 4 + ["FALLING_STAR", "VENERATE"],
-    # 静默猎手（Silent.StartingDeck，猎人观测调研.md 第一节）：打击 ×5、防御 ×5、中和、生存者
+    # Silent (Silent.StartingDeck): Strike x5, Defend x5, Neutralize, Survivor
     "SILENT": ["STRIKE_SILENT"] * 5 + ["DEFEND_SILENT"] * 5 + ["NEUTRALIZE", "SURVIVOR"],
-    # Fool（v0.113.0 新角色，Fool.StartingDeck）：打击 ×5、防御 ×4、愚者射击
+    # Fool (new character in v0.113.0, Fool.StartingDeck): Strike x5, Defend x4, Fool's Shot
     "FOOL": ["STRIKE_FOOL"] * 5 + ["DEFEND_FOOL"] * 4 + ["FOOLISH_SHOT"],
-    # 铁甲战士（Ironclad.StartingDeck，铁甲与亡灵契约师观测调研.md 第一节）：打击 ×5、防御 ×4、痛击
+    # Ironclad (Ironclad.StartingDeck): Strike x5, Defend x4, Bash
     "IRONCLAD": ["STRIKE_IRONCLAD"] * 5 + ["DEFEND_IRONCLAD"] * 4 + ["BASH"],
-    # 亡灵契约师（Necrobinder.StartingDeck，v0.113.1 反编译源码核对）：打击 ×4、防御 ×4、护卫、出击
+    # Necrobinder (Necrobinder.StartingDeck, checked against v0.113.1 decompiled source): Strike x4, Defend x4, Bodyguard, Unleash
     "NECROBINDER": ["STRIKE_NECROBINDER"] * 4 + ["DEFEND_NECROBINDER"] * 4 + ["BODYGUARD", "UNLEASH"],
 }
 
@@ -41,7 +41,7 @@ class CurriculumConfig:
 
     @staticmethod
     def for_character(character: str, ascension: int = 10) -> "CurriculumConfig":
-        """按角色取卡池、遗物池、药水池（目录里的池名为 角色_CARD_POOL 等）；故障机器人与默认值相同。"""
+        """Card, relic and potion pools per character (catalog pool names are CHARACTER_CARD_POOL etc.); Defect uses the defaults."""
         if character not in STARTING_DECK:
             raise ValueError(f"No starting deck for {character} in curriculum.STARTING_DECK")
         return CurriculumConfig(character, ascension, f"{character}_CARD_POOL", ("SHARED_RELIC_POOL", f"{character}_RELIC_POOL"),
@@ -58,31 +58,29 @@ class CombatCurriculum:
         self.potions = catalog.potion_pool(c.potion_pools, ("Common", "Uncommon", "Rare"))
         self.counter = 0
 
-    # Boss 名额里各幕的比例。6 : 3 : 1 → 第 2,866 版起 8 : 1.5 : 0.5（第一幕是卡点，后两幕用估计牌组一场未胜）
-    # → 第 8,360 版起 5 : 4.5 : 0.5：第一幕 Boss 胜率已到约八成，第二幕 Boss 成了新卡点，且有了整局里的真实牌组可练
-    # → 构筑训练起 2.5 : 6.5 : 1：第一幕 Boss 的真实练习胜率已近七成，名额让给第二幕
-    # → 第 9,400 版回退后 3.5 : 5.5 : 1：第一幕练习减半之后，第一幕 Boss 的真实练习胜率从 0.67 一路掉到 0.36，退回一部分
-    # → 改为可配置（TrainConfig.boss_act_probs，默认仍是 3.5 : 5.5 : 1），实例上的 boss_act_probs 优先
+    # Per-act share of Boss slots. History: 6:3:1 -> 8:1.5:0.5 (v2,866, act 1 was the bottleneck) -> 5:4.5:0.5 (v8,360, act 2 Boss became the bottleneck)
+    # -> 2.5:6.5:1 (build training) -> 3.5:5.5:1 (after the v9,400 rollback: halving act 1 practice dropped its real-practice win rate from 0.67 to 0.36).
+    # Now configurable (TrainConfig.boss_act_probs, default still 3.5:5.5:1); boss_act_probs on the instance takes precedence.
     BOSS_ACT_PROBS = (0.35, 0.55, 0.10)
 
     def sample(self, progress: float, boss_fraction: float = 0.0, pools: "SnapshotPools | None" = None,
                real_share: float = 0.0, real_fractions=(0.0, 0.0, 0.0), probe_share: float = 0.0, elite_shares=(0.0, 0.0, 0.0),
                solver=None, solver_share: float = 0.0, mix_fraction: float = 0.0, mix_elite_share: float = 0.0,
                second_share: float = 0.0, chain_share: float = 0.0) -> dict:
-        """progress ∈ [0, 1]：0 只打第一幕普通怪、初始牌组；1 覆盖三幕全部遭遇、成型牌组。
-        boss_fraction：按这个比例改打 Boss（spec 带 slot="boss"，不计入进度调节）；池里有这一幕的真实快照时，按 real_share 改用快照
-        （一个数对三幕都适用，也可按幕给三个数），
-        其中 probe_share 用整局中途的快照（spec 带 "_view"：快照那一刻的局面视图，采集进程取走后给牌组打分当标签）。
-        real_fractions[幕]：按这个比例（占全部战斗）用这一幕的真实快照重打当时那场普通战或精英战（slot="act1"/"act2"/"act3"，不计入进度调节），
-        其中 elite_shares[幕] 打精英战（精英战在整局里远少于普通战，按自然比例只占一成多）；这一幕的池还空着就改打第二幕，第二幕也空就打随机构筑。
-        mix_fraction：按这个比例打随机构筑（slot="mix"）：牌组按幕末规模随机配（同 _boss），打该幕的普通战或精英战，
-        让模型练到自己不抓的牌；其中 mix_elite_share 打精英战。
-        以上都抽完剩下的份额按进度出题（slot 为 None，参与进度调节）。
-        solver（solver_pool.SolverPool）：用真实快照的 Boss 名额里，按 solver_share 改打求解器判定能赢的局面（spec 带 "cert"）。
-        second_share：第三幕的 Boss 名额里改打“第二个 Boss”真实快照（A10 最后一幕连打两个，带着第一场打完后的血量）的比例。
-        chain_share（决策记录 187）：第三幕第一个 Boss 的真实快照里按这个比例连打（spec 带 next_encounter：打赢接着打第二个，按两场结算）。
-        第三幕的两类真实快照按遭遇的输率加权抽（record / loss_power，见 _pick）。
-        几个比例都为 0 时随机数序列与以前相同（评测的固定战斗不变）。"""
+        """progress in [0, 1]: 0 = act 1 normal fights only, starter deck; 1 = all encounters of all three acts, developed decks.
+        boss_fraction: share of fights replaced by Bosses (spec has slot="boss", excluded from progress adjustment); when the pool has real snapshots for the act, real_share of them use snapshots
+        (one number for all acts, or three per-act numbers),
+        of which probe_share use mid-run snapshots (spec has "_view": the state view at snapshot time, taken by the actor to label deck scoring).
+        real_fractions[act]: share (of all fights) replaying that act's real snapshot against the original normal or elite fight (slot="act1"/"act2"/"act3", excluded from progress adjustment),
+        of which elite_shares[act] are elites (elites are far rarer than normal fights in runs, only about a tenth naturally); if the act's pool is empty use act 2, and if that is empty too, a random build.
+        mix_fraction: share of random builds (slot="mix"): deck randomly sized for end of act (as _boss), fighting that act's normal or elite fights,
+        so the model practises cards it would not pick itself; mix_elite_share of them are elites.
+        The remaining share is progress-based (slot None, counts toward progress adjustment).
+        solver (solver_pool.SolverPool): within real-snapshot Boss slots, solver_share play solver-certified winnable positions (spec has "cert").
+        second_share: share of act 3 Boss slots using "second Boss" real snapshots (A10's last act has two Bosses back to back, carrying HP from the first).
+        chain_share (decision record 187): share of act 3 first-Boss snapshots played as a chain (spec has next_encounter: on a win continue to the second, scored as two fights).
+        Both kinds of act 3 real snapshots are drawn weighted by encounter loss rate (record / loss_power, see _pick).
+        With all shares at 0 the random sequence is unchanged (fixed eval fights stay the same)."""
         if boss_fraction > 0 and self.rng.random() < boss_fraction:
             act = int(self.rng.choice(3, p=getattr(self, "boss_act_probs", self.BOSS_ACT_PROBS)))
             if act == 2 and second_share > 0 and pools is not None and pools.boss2 and self.rng.random() < second_share:
@@ -95,7 +93,7 @@ class CombatCurriculum:
                     if spec is not None:
                         return spec
                 if pools.probe[act] and self.rng.random() < probe_share:
-                    # 中途快照没有对应的 Boss 战：从这一幕最近打过的 Boss 里随机挑一个
+                    # Mid-run snapshots have no matching Boss fight: pick one of the act's recently fought Bosses at random
                     boss = pools.boss[act][int(self.rng.integers(len(pools.boss[act])))]
                     return self._real(pools.probe[act], "boss", encounter=boss["encounter"])
                 if act == 2 and chain_share > 0:
@@ -122,13 +120,13 @@ class CombatCurriculum:
         r, p = self.rng, float(np.clip(progress, 0, 1))
         act = int(r.choice(3, p=self._act_probs(p)))
         enc = str(r.choice(["weak", "regular", "elite", "boss"], p=self._enc_probs(p, act)))
-        # 牌组成长：约等于到该幕为止拿到的卡数
+        # Deck growth: roughly the number of cards obtained by this act
         n_added = int(r.integers(0, 1 + round(p * (4 + 6 * act))))
         deck = [{"id": cid, "upgrades": 0} for cid in STARTING_DECK[self.cfg.character]]
-        if self.cfg.ascension >= 5:   # 进阶 5（AscendersBane）起初始牌组带一张不可移除的诅咒
+        if self.cfg.ascension >= 5:   # from Ascension 5 (AscendersBane) the starter deck has an unremovable curse
             deck.append({"id": "ASCENDERS_BANE", "upgrades": 0})
-        for _ in range(int(r.integers(0, 1 + round(p * (1 + 2 * act))))):   # 删去基础牌
-            basics = [i for i, d in enumerate(deck) if d["id"].startswith(("STRIKE_", "DEFEND_"))]   # 诅咒不可删
+        for _ in range(int(r.integers(0, 1 + round(p * (1 + 2 * act))))):   # remove basic cards
+            basics = [i for i, d in enumerate(deck) if d["id"].startswith(("STRIKE_", "DEFEND_"))]   # curses cannot be removed
             if len(basics) > 4:
                 deck.pop(int(r.choice(basics)))
         for _ in range(n_added):
@@ -153,14 +151,14 @@ class CombatCurriculum:
             "hp_fraction": hp_frac,
         }
 
-    # 按学习潜力选题（决策记录 226）：p̂ 的经验分位（第 122,056 版在 2,100 个第三幕第一个 Boss 快照上，价值头估值经逻辑函数换成 p̂，
-    # tools/health/p_calib.py），按价值估计在池里的排序分位查表
+    # Pick by learning potential (decision record 226): empirical quantiles of p̂ (v122,056 on 2,100 act 3 first-Boss snapshots, value head mapped to p̂ via logistic,
+    # tools/health/p_calib.py), looked up by the value estimate's rank quantile in the pool
     PHAT_QUANTILES = [0.0179, 0.0226, 0.0307, 0.0398, 0.049, 0.0657, 0.0818, 0.1002, 0.1118, 0.1297, 0.1453, 0.1605, 0.1775, 0.1941, 0.2163, 0.2315, 0.2492, 0.2641, 0.2805, 0.2955, 0.309, 0.333, 0.3503, 0.3671, 0.3803, 0.4058, 0.4196, 0.445, 0.4625, 0.4725, 0.4943, 0.5091, 0.5322, 0.5486, 0.5671, 0.5845, 0.6064, 0.6199, 0.6358, 0.6522, 0.6748, 0.6874, 0.7024, 0.7142, 0.7263, 0.7377, 0.7492, 0.7656, 0.778, 0.788, 0.7995, 0.807, 0.8172, 0.8259, 0.833, 0.8411, 0.8477, 0.8578, 0.8642, 0.8737, 0.8791, 0.8841, 0.8922, 0.8959, 0.9024, 0.9095, 0.9145, 0.9206, 0.9252, 0.929, 0.9326, 0.9381, 0.9429, 0.9453, 0.9487, 0.9516, 0.9542, 0.9588, 0.9619, 0.9641, 0.9669, 0.9696, 0.9714, 0.9728, 0.9748, 0.9764, 0.9778, 0.9794, 0.9808, 0.9824, 0.9842, 0.9856, 0.9874, 0.9884, 0.9895, 0.9909, 0.9925, 0.9932, 0.9943, 0.9954, 0.9974]
     pq_weight, pq_power, pq_drop, pq_mix = False, 3.0, 0.15, 0.1
 
     def _pick_pq(self, pool) -> dict:
-        """连打练习按学习潜力抽：池里有价值估计的按排序分位查 p̂，权重 ∝ [p̂(1−p̂)]^pq_power，分位低于 pq_drop 的为 0；
-        还没有估计的给平均权重；再混 pq_mix 的等概率。"""
+        """Chain practice drawn by learning potential: entries with value estimates look up p̂ by rank quantile, weight ∝ [p̂(1−p̂)]^pq_power, 0 below quantile pq_drop;
+        entries without estimates get the mean weight; then mix in pq_mix uniform."""
         vs = [e.get("v") for e in pool]
         known = sorted(v for v in vs if v is not None)
         if len(known) < 8:
@@ -178,8 +176,8 @@ class CombatCurriculum:
         w = (1 - self.pq_mix) * w / max(w.sum(), 1e-12) + self.pq_mix / len(w)
         return pool[int(self.rng.choice(len(pool), p=w / w.sum()))]
 
-    # 按遭遇的输率加权抽第三幕 Boss 快照（决策记录 187）：每个键（第二个 Boss 为 ("b2", 遭遇)，连打为 ("chain", 第一个, 第二个)）
-    # 记最近练习的输率（指数平均，没数据时按 0.5），抽中的概率正比于 输率 ** loss_power；loss_power 为 0 时等概率
+    # Draw act 3 Boss snapshots weighted by encounter loss rate (decision record 187): each key (second Boss ("b2", encounter), chain ("chain", first, second))
+    # tracks recent practice loss rate (EMA, 0.5 without data); draw probability ∝ loss_rate ** loss_power; uniform when loss_power is 0
     loss_power = 0.0
     LOSS_EMA = 0.02
 
@@ -196,8 +194,8 @@ class CombatCurriculum:
         return pool[int(self.rng.choice(len(pool), p=w / w.sum()))]
 
     def _real(self, pool, slot: str, encounter: str | None = None, weight_key=None, chain: bool = False) -> dict:
-        """整局里的真实局面：快照 + 当时那场战斗的遭遇；只有抽牌、敌人行动等随机数不同。
-        Boss 练习带上快照那一刻的局面视图（"_view"，不发给引擎），练习结果就是这副牌的打分标签。"""
+        """A real state from a full run: snapshot + the encounter of that fight; only draws, enemy moves and other randomness differ.
+        Boss practice carries the state view at snapshot time ("_view", not sent to the engine); the practice result is this deck's scoring label."""
         e = self._pick_pq(pool) if chain and self.pq_weight else self._pick(pool, weight_key)
         self.counter += 1
         spec = {"character": self.cfg.character, "ascension": self.cfg.ascension, "seed": f"S{self.counter}_{int(self.rng.integers(1 << 30))}",
@@ -211,13 +209,13 @@ class CombatCurriculum:
         if chain:
             spec["next_encounter"] = e["next"]
             if e.get("v") is not None:
-                spec["_pv"] = e["v"]      # 快照入池时的价值估计（决策记录 226），不发给引擎，练习结束与输赢一起记下
+                spec["_pv"] = e["v"]      # value estimate when the snapshot entered the pool (decision record 226); not sent to the engine, recorded with the outcome
         if slot == "boss" and e.get("view") is not None:
             spec["_view"] = e["view"]
         return spec
 
     def chain_problem(self, problems: list, weights: np.ndarray) -> dict:
-        """第三幕双 Boss 专项（决策记录 287）：按题目权重抽一题连打，每场换新种子。"""
+        """Act 3 double-Boss drill (decision record 287): draw one chain by problem weight, new seed each fight."""
         e = problems[int(self.rng.choice(len(problems), p=weights))]
         self.counter += 1
         spec = {"character": self.cfg.character, "ascension": self.cfg.ascension, "seed": f"P{self.counter}_{int(self.rng.integers(1 << 30))}",
@@ -226,8 +224,8 @@ class CombatCurriculum:
         return spec
 
     def _boss(self, act: int) -> dict:
-        """幕末 Boss：牌组按“打到这一幕结尾”的正常规模配（估计值：第一幕约拿 5–9 张牌、1–3 个遗物，后面每幕再多 6–7 张、2–3 个），
-        与进度无关。按进度配的牌组在进度 0.3 时最多只多 1 张牌，远弱于整局里真打到 Boss 时的牌组。"""
+        """End-of-act Boss: deck sized "as at the end of this act" (estimate: act 1 about 5-9 cards and 1-3 relics, each later act 6-7 more cards and 2-3 relics),
+        independent of progress. Progress-based decks have at most 1 extra card at progress 0.3, far weaker than real decks reaching a Boss."""
         deck, relics, potions = self._act_end_deck(act)
         self.counter += 1
         return {
@@ -236,11 +234,11 @@ class CombatCurriculum:
             "hp_fraction": float(self.rng.uniform(0.5, 1.0)), "room": "Boss", "slot": "boss",
         }
 
-    # 随机构筑各幕的比例
+    # Per-act share of random builds
     MIX_ACT_PROBS = (0.4, 0.4, 0.2)
 
     def _mix(self, elite_share: float) -> dict:
-        """随机构筑：幕末规模的随机牌组（同 _boss）打这一幕的普通战或精英战。真实快照里只有模型自己抓的牌，这一类让它练到别的牌。"""
+        """Random build: random end-of-act-size deck (as _boss) against that act's normal or elite fight. Real snapshots only contain cards the model picks; this lets it practise others."""
         act = int(self.rng.choice(3, p=self.MIX_ACT_PROBS))
         enc = "elite" if self.rng.random() < elite_share else "regular"
         deck, relics, potions = self._act_end_deck(act)
@@ -252,26 +250,26 @@ class CombatCurriculum:
         }
 
     def _fight(self, pools: "SnapshotPools | None", act: int, elite_share: float) -> dict | None:
-        """这一幕的真实快照重打当时那场普通战或精英战；池还空着时返回 None。"""
+        """Replay that act's real snapshot against the original normal or elite fight; None if the pool is empty."""
         if pools is None or not (pools.monster[act] or pools.elite[act]):
             return None
         elite = bool(pools.elite[act]) and (not pools.monster[act] or self.rng.random() < elite_share)
         return self._real(pools.elite[act] if elite else pools.monster[act], f"act{act + 1}")
 
     def _act_end_deck(self, act: int) -> tuple[list, list, list]:
-        """打到这一幕结尾的正常规模：牌组、遗物、药水。"""
+        """Normal size at the end of this act: deck, relics, potions."""
         r = self.rng
         deck = [{"id": cid, "upgrades": 0} for cid in STARTING_DECK[self.cfg.character]]
         if self.cfg.ascension >= 5:
             deck.append({"id": "ASCENDERS_BANE", "upgrades": 0})
-        for _ in range(int(r.integers(0, 2 + act))):     # 删牌：商店、事件
+        for _ in range(int(r.integers(0, 2 + act))):     # removals: shops, events
             basics = [i for i, d in enumerate(deck) if d["id"].startswith(("STRIKE_", "DEFEND_"))]
             if len(basics) > 4:
                 deck.pop(int(r.choice(basics)))
         for _ in range(int(r.integers(5 + 6 * act, 10 + 7 * act))):
             rarity = str(r.choice(["Common", "Uncommon", "Rare"], p=[0.55, 0.35, 0.10]))
             deck.append({"id": str(r.choice(self.cards[rarity])), "upgrades": 0})
-        for d in deck:                                    # 升级：休息处锻造、事件
+        for d in deck:                                    # upgrades: rest-site smithing, events
             if r.random() < 0.15 + 0.2 * act:
                 d["upgrades"] = 1
         relics = []
@@ -294,23 +292,23 @@ class CombatCurriculum:
 
 
 class SnapshotPools:
-    """整局里攒下的真实局面（每个采集进程一份）：选路线时的玩家快照 + 紧接着那场战斗的遭遇（引擎的 Snapshot.Extra）。
-    boss[幕]：各幕 Boss 战前；monster[幕] / elite[幕]：各幕每场普通战、精英战前；
-    probe[幕]：整局中途随机抽的选路线时刻（不管下一场打什么），拿去打这一幕的 Boss，给牌组打分提供“牌还没攒齐”时的标签。
-    每个池只留最近 size 份，跟着策略的牌组一起变。快照附带那一刻的局面视图（features.deck_view），牌组打分用。"""
+    """Real states saved from full runs (one set per actor): player snapshot at route choice + the encounter of the next fight (engine Snapshot.Extra).
+    boss[act]: before each act's Boss; monster[act] / elite[act]: before each normal / elite fight of the act;
+    probe[act]: random mid-run route-choice moments (regardless of the next fight), played against that act's Boss to label deck scoring when "the deck isn't complete yet".
+    Each pool keeps only the latest size entries, tracking the policy's decks. Snapshots carry the state view at that moment (features.deck_view) for deck scoring."""
 
     def __init__(self, size: int):
         self.boss = [deque(maxlen=size) for _ in range(3)]
         self.probe = [deque(maxlen=size) for _ in range(3)]
         self.monster = [deque(maxlen=size) for _ in range(3)]
         self.elite = [deque(maxlen=size) for _ in range(3)]
-        self.boss2 = deque(maxlen=size)      # 第三幕第二个 Boss 战前（同时也在 boss[2] 里）
+        self.boss2 = deque(maxlen=size)      # before act 3's second Boss (also in boss[2])
 
     def add(self, combat: dict, snap: str, view=None, second: bool = False, next_encounter: str | None = None, prev_encounter: str | None = None) -> dict:
         e = {"act": combat["act"], "encounter": combat["encounter"], "room": combat["room"], "snap": snap, "view": view}
-        if next_encounter:      # 第三幕第一个 Boss：紧接着的第二个 Boss（连打练习用，决策记录 187）
+        if next_encounter:      # act 3 first Boss: the second Boss right after (for chain practice, decision record 187)
             e["next"] = next_encounter
-        if prev_encounter:      # 第二个 Boss：本幕已经打赢的第一个（观测头部 16，决策记录 194）
+        if prev_encounter:      # second Boss: the first one already beaten this act (observation header 16, decision record 194)
             e["prev"] = prev_encounter
         if combat["room"] == "Boss" and combat["act"] < 3:
             self.boss[combat["act"]].append(e)

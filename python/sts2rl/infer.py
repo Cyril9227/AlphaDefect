@@ -1,24 +1,24 @@
-"""搜索、评测用的推理路径与共用推理进程（2026-11-16，PIMC 推理侧提速；测量与核对见 tools/pimc_infer.py）。
+"""Inference path for search and eval, plus a shared inference process (2026-11-16, PIMC inference speedups; measurements and checks in tools/pimc_infer.py).
 
-InferEngine：一个网络的推理入口，Ragged → (对数几率 [N, M], 价值 [N])，都是 CPU 上的 float32 numpy。
-  - torch.inference_mode + PolicyValueNet.forward_infer（只算策略与价值，与 forward 的这两项逐位相同）；
-  - precision："fp32"（默认）、"tf32"（矩阵乘用 TF32）、"bf16"、"fp16"（显卡上用 autocast），输出一律转回 float32；
-  - fast：显卡上改用学习端的打包变长注意力（PolicyValueNet._attend_packed，嵌套张量 SDPA，不分组不填充；fp32 下与分组填充差约 1e-5）；
+InferEngine: inference entry point for one network, Ragged -> (logits [N, M], value [N]), both float32 numpy on CPU.
+  - torch.inference_mode + PolicyValueNet.forward_infer (policy and value only, bit-identical to those outputs of forward);
+  - precision: "fp32" (default), "tf32" (TF32 matmuls), "bf16", "fp16" (autocast on GPU); outputs are always converted back to float32;
+  - fast: on GPU use the learner's packed variable-length attention (PolicyValueNet._attend_packed, nested-tensor SDPA, no grouping or padding; ~1e-5 from grouped padding in fp32);
   - compile：torch.compile(forward_infer, dynamic=True)；
-  - int8：CPU 上对编码器前馈两层、候选与价值头做动态量化（torch.ao.quantization.quantize_dynamic）；threads：CPU 线程数（0 为不改）；
-  - packed：显卡上把整批输入按数据类型拼成几块、各一次拷到显卡（Batch.to 是每个数组各拷一次，约 50 次）。
-  实测（reports/PIMC推理侧提速.md）：fp32 以外各项都没有在搜索上带来收益，bf16、int8 偏差大，不要用在搜索上。
-serve / InferClient：一台机器一个推理进程，所有搜索分片经 Unix 套接字共用。推理进程收到第一个请求后，
-  等到所有已连接的客户端都在等（同步客户端最多一个请求在途），或等满 wait_ms，或凑满 max_rows 帧，就把这些请求合成一批前向，再按请求拆开回复。
-  同训练采集进程的 infer_wait_ms 凑批（actor.py），只是跨进程。CPU 吃满的机器上要把推理进程钉在一个单独的快核上（taskset、nice），
-  depth 用 1（2 是组批与前向分两个线程，Python 里两线程抢 GIL，实测更慢）。
+  - int8: dynamic quantization on CPU of the encoder's two FFN layers and the candidate and value heads (torch.ao.quantization.quantize_dynamic); threads: CPU thread count (0 = unchanged);
+  - packed: on GPU, concatenate the batch inputs by dtype into a few blocks, one copy each (Batch.to copies each array separately, ~50 copies).
+  Measured (reports/PIMC推理侧提速.md): nothing beyond fp32 helped search; bf16 and int8 deviate too much, do not use them for search.
+serve / InferClient: one inference process per machine, shared by all search shards over a Unix socket. After the first request, the process
+  waits until every connected client is waiting (sync clients have at most one request in flight), or wait_ms elapses, or max_rows frames accumulate, then runs one batched forward and splits the replies.
+  Same batching as the actors' infer_wait_ms (actor.py), but across processes. On machines with saturated CPUs, pin the inference process to a dedicated fast core (taskset, nice),
+  and use depth 1 (2 splits batching and forward across two threads, which contend for the GIL and measured slower).
 
-线上协议（小端）：每条消息 = u32 长度（不含这 4 字节）+ u8 类型 + 内容。
-  类型 1 推理请求：u32 N、ΣT、ΣM、标志（第 0 位：带特权特征 tok_priv），接着 modes i32[N]、header i32[N, 34]、
-    每帧记录数 i32[N]、每帧候选数 i32[N]、tok_ints i32[ΣT, 5]、tok_feats f32[ΣT, TOK_FEATS]、（tok_priv f32[ΣT, 2]）、cand_ints i32[ΣM, 5]、cand_feats f32[ΣM, CAND_FEATS]（格式 29 起 30、20 项；两端都用 protocol 的常量）。
-    回复类型 1：u32 N、宽度 W，对数几率 f32[N, W]（没有的候选为 -inf），价值 f32[N]。
-  类型 2 统计：回复类型 2，JSON（批数、帧数、各段耗时）。
-  类型 9 出错：回复内容为 UTF-8 的错误文本（推理进程不退出）。
+Wire protocol (little-endian): each message = u32 length (excluding these 4 bytes) + u8 type + payload.
+  Type 1 inference request: u32 N, ΣT, ΣM, flags (bit 0: privileged features tok_priv present), then modes i32[N], header i32[N, 34],
+    records per frame i32[N], candidates per frame i32[N], tok_ints i32[ΣT, 5], tok_feats f32[ΣT, TOK_FEATS], (tok_priv f32[ΣT, 2]), cand_ints i32[ΣM, 5], cand_feats f32[ΣM, CAND_FEATS] (30 and 20 from format 29; both ends use the protocol constants).
+    Reply type 1: u32 N, width W, logits f32[N, W] (-inf for missing candidates), value f32[N].
+  Type 2 stats: reply type 2, JSON (batches, frames, per-stage timings).
+  Type 9 error: payload is UTF-8 error text (the inference process keeps running).
 """
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ T_INFER, T_STATS, T_ERROR = 1, 2, 9
 
 
 def parse_spec(spec: str) -> dict:
-    """"fp32" / "tf32" / "bf16" / "fp16"，后面可接 ",int8"、",threads=N"、",nopack"、",fast"、",compile" → InferEngine 的关键字参数（例 "fp32,int8,threads=4"）。"""
+    """"fp32" / "tf32" / "bf16" / "fp16", optionally followed by ",int8", ",threads=N", ",nopack", ",fast", ",compile" -> InferEngine keyword args (e.g. "fp32,int8,threads=4")."""
     parts = spec.split(",")
     opt: dict = {"precision": parts[0]}
     for p in parts[1:]:
@@ -56,12 +56,12 @@ def parse_spec(spec: str) -> dict:
         elif p.startswith("threads="):
             opt["threads"] = int(p[8:])
         elif p:
-            raise ValueError(f"不认识的推理选项：{p}")
+            raise ValueError(f"unknown inference option: {p}")
     return opt
 
 
 def load_net(ckpt: str, device: str = "cpu", ema: bool = False):
-    """按 boss_pimc.Runner 的办法载入检查点（ema 时有滑动平均权重就用它）。"""
+    """Load a checkpoint the way boss_pimc.Runner does (with ema, use the EMA weights if present)."""
     import torch
     from .model import ModelConfig, PolicyValueNet, load_state
     blob = torch.load(ckpt, map_location="cpu", weights_only=False)
@@ -71,11 +71,11 @@ def load_net(ckpt: str, device: str = "cpu", ema: bool = False):
     return net.to(device)
 
 
-# ---------------------------------------------------------------- 整批输入一次拷到显卡
+# ---------------------------------------------------------------- Copy the whole batch to GPU at once
 
 def batch_to_packed(b: Batch, device, pin: bool = True) -> dict:
-    """Batch.to 的等价物：按数据类型把所有数组拼成一块（int64、float32、bool 各一块），各一次拷到 device，再切回原来的形状。
-    显卡上省掉约 50 次小拷贝（每次都要从可分页内存同步拷）；结果与 Batch.to 的逐个拷贝数值相同。"""
+    """Equivalent of Batch.to: concatenate all arrays by dtype into one block each (int64, float32, bool), copy each once to device, then split back to the original shapes.
+    Saves ~50 small copies on GPU (each a synchronous copy from pageable memory); values are identical to Batch.to's per-array copies."""
     import torch
     arrs = {}
     for k, v in b.__dict__.items():
@@ -105,16 +105,16 @@ def batch_to_packed(b: Batch, device, pin: bool = True) -> dict:
     return out
 
 
-# ---------------------------------------------------------------- 推理入口
+# ---------------------------------------------------------------- Inference entry point
 
 class InferEngine:
-    """一个网络的推理入口。run(r) → (对数几率 float32[N, W], 价值 float32[N])（numpy，CPU）。见模块说明。"""
+    """Inference entry point for one network. run(r) -> (logits float32[N, W], value float32[N]) (numpy, CPU). See the module docstring."""
 
     def __init__(self, net, device: str = "cpu", precision: str = "fp32", int8: bool = False, threads: int = 0, packed: bool = True,
                  fast: bool = False, compile: bool = False):
         import torch
         if precision not in PRECISIONS:
-            raise ValueError(f"precision 只能是 {PRECISIONS}")
+            raise ValueError(f"precision must be one of {PRECISIONS}")
         self.torch = torch
         self.device = str(device)
         self.cuda = self.device.startswith("cuda")
@@ -124,10 +124,10 @@ class InferEngine:
         net.infer_ready()
         if int8:
             if self.cuda:
-                raise ValueError("int8 动态量化只在 CPU 上")
+                raise ValueError("int8 dynamic quantization is CPU-only")
             import copy
-            # 只量化算量大的层：编码器各层的前馈两层（注意力的 in_proj 是参数不是 Linear，out_proj 是不可动态量化的 Linear），
-            # 战斗与局外的候选打分头、价值头。别的 Linear 多是清零初始化的小映射，content_proj 只对整张内容表算一次再缓存（_content 读它的 .weight）
+            # Quantize only the heavy layers: the two FFN layers of each encoder layer (attention in_proj is a parameter, not a Linear; out_proj is a Linear that cannot be dynamically quantized),
+            # the combat and out-of-combat candidate heads, and the value head. Other Linears are mostly small zero-initialized maps; content_proj is applied once to the whole content table and cached (_content reads its .weight)
             spec = {n: torch.ao.quantization.default_dynamic_qconfig for n, m in net.named_modules()
                     if type(m) is torch.nn.Linear and (n.startswith("encoder.") or n.split(".")[0] in ("cand_mlp", "cand_mlp_m", "value_mlp", "value_mlp_m"))}
             net = torch.ao.quantization.quantize_dynamic(copy.deepcopy(net).cpu(), spec, dtype=torch.qint8)
@@ -136,7 +136,7 @@ class InferEngine:
         self.net = net
         self.precision, self.int8, self.packed = precision, bool(int8), bool(packed)
         self.fast = bool(fast) and self.cuda
-        # compile：torch.compile(forward_infer, dynamic=True)，融合逐元素的小算子、减少每批的启动次数（形状不固定，不用 CUDA Graphs）
+        # compile: torch.compile(forward_infer, dynamic=True) fuses small elementwise ops and reduces per-batch launches (shapes vary, so no CUDA Graphs)
         self.fwd = torch.compile(net.forward_infer, dynamic=True) if compile else net.forward_infer
         self.compiled = bool(compile)
         self.amp = {"bf16": torch.bfloat16, "fp16": torch.float16}.get(precision)
@@ -145,15 +145,15 @@ class InferEngine:
 
     @contextlib.contextmanager
     def _ctx(self):
-        """前向时的设置：自动混合精度、TF32、打包注意力（net.fast）。后两项是进程级 / 网络级的开关，退出时还原，
-        同一进程里别的 InferEngine（离线对照时共用一个网络）不受影响。"""
+        """Forward-time settings: autocast, TF32, packed attention (net.fast). The latter two are process-/network-level switches restored on exit,
+        so other InferEngines in the same process (sharing one network in offline comparisons) are unaffected."""
         torch = self.torch
         tf32_old, fast_old = torch.backends.cuda.matmul.allow_tf32, getattr(self.net, "fast", False)
         mha_old = torch.backends.mha.get_fastpath_enabled()
         try:
             torch.backends.cuda.matmul.allow_tf32 = self.precision == "tf32"
             self.net.fast = self.fast
-            if self.int8:       # 编码器层的融合快速路径要读 linear1.weight 等张量，量化后的 Linear 没有，只能走普通路径
+            if self.int8:       # the encoder layer's fused fast path reads tensors like linear1.weight, which quantized Linears lack, so use the regular path
                 torch.backends.mha.set_fastpath_enabled(False)
             if self.amp is None:
                 yield
@@ -184,7 +184,7 @@ class InferEngine:
         return self.run_batch(b)
 
 
-# ---------------------------------------------------------------- 线上编码
+# ---------------------------------------------------------------- Wire encoding
 
 _REQ = struct.Struct("<IIII")
 _RESP = struct.Struct("<II")
@@ -204,7 +204,7 @@ def _recv_exact(sock: socket.socket, n: int) -> bytearray:
     while got < n:
         k = sock.recv_into(view[got:], n - got)
         if k == 0:
-            raise ConnectionError("对端关闭了连接")
+            raise ConnectionError("peer closed the connection")
         got += k
     return buf
 
@@ -215,7 +215,7 @@ def _recv_msg(sock: socket.socket) -> tuple[int, bytearray]:
 
 
 def encode_ragged(r: Ragged, with_priv: bool = False) -> list:
-    """Ragged → 推理请求的内容（若干段，直接交给 _send）。"""
+    """Ragged -> inference request payload (several segments, passed straight to _send)."""
     N, ST, SC = len(r), len(r.tok_ints), len(r.cand_ints)
     h = r.header
     if h.shape[1] < HEADER_INTS:
@@ -254,7 +254,7 @@ def decode_ragged(buf) -> Ragged:
     return r
 
 
-# ---------------------------------------------------------------- 共用推理进程
+# ---------------------------------------------------------------- Shared inference process
 
 class _Conn:
     __slots__ = ("sock", "name")
@@ -264,10 +264,10 @@ class _Conn:
 
 
 def serve(engine: InferEngine, path: str, wait_ms: float = 2.0, max_rows: int = 1024, log=print, stop=None, depth: int = 1) -> dict:
-    """在 Unix 套接字 path 上提供推理，直到 stop()（不给时一直跑）为真。凑批规则见模块说明。返回统计。
-    depth=1：主线程收请求、凑批、组批、前向、回复，依次做；
-    depth=2：前向与回复交给工作线程。显卡在算第 k 批时，主线程照收请求，等没在途的客户端都到了（或等满 wait_ms、凑满 max_rows）
-    就先把第 k+1 批组好排队，第 k 批一完立刻接着算：组批与前向重叠，满载时每批的时间从“组批 + 前向 + 回复”降到两者的较大者。"""
+    """Serve inference on Unix socket path until stop() (runs forever if not given) returns true. Batching rules in the module docstring. Returns stats.
+    depth=1: the main thread receives, batches, collates, runs forward and replies, in sequence;
+    depth=2: forward and replies go to a worker thread. While the GPU computes batch k, the main thread keeps receiving; once all idle clients have arrived (or wait_ms / max_rows is hit)
+    it prepares batch k+1 in the queue, run right after batch k: collation overlaps forward, so under full load each batch takes max(collate, forward + reply) instead of their sum."""
     import queue
     import threading
     with contextlib.suppress(FileNotFoundError):
@@ -283,14 +283,14 @@ def serve(engine: InferEngine, path: str, wait_ms: float = 2.0, max_rows: int = 
     sel.register(wake_r, selectors.EVENT_READ, "wake")
     conns: dict[int, _Conn] = {}
     pending: list[tuple[_Conn, Ragged]] = []
-    inflight: list[set] = []          # 已交给工作线程、还没回复完的各批的客户端
+    inflight: list[set] = []          # clients of batches handed to the worker and not yet fully replied
     to_close: list[_Conn] = []
     first_t = 0.0
     st = {"batches": 0, "rows": 0, "reqs": 0, "t_recv": 0.0, "t_collate": 0.0, "t_fwd": 0.0, "t_send": 0.0, "t_wait": 0.0,
           "rows_hist": {}, "t0": time.time(), "errors": 0, "depth": depth}
     wait = wait_ms / 1000.0
     jobs: queue.Queue = queue.Queue()
-    log(f"推理进程就绪：{path}（{engine.device}，{engine.precision}{'，int8' if engine.int8 else ''}，凑批最多等 {wait_ms} 毫秒、最多 {max_rows} 帧，流水深度 {depth}）")
+    log(f"inference process ready: {path} ({engine.device}, {engine.precision}{', int8' if engine.int8 else ''}, batch wait up to {wait_ms} ms, up to {max_rows} frames, pipeline depth {depth})")
 
     def close(c: _Conn):
         with contextlib.suppress(Exception):
@@ -309,12 +309,12 @@ def serve(engine: InferEngine, path: str, wait_ms: float = 2.0, max_rows: int = 
         if err is None:
             try:
                 logits, values = engine.run_batch(b)
-            except Exception:       # 坏请求不拖垮推理进程：这一批的客户端都收到出错回复
+            except Exception:       # a bad request must not bring down the process: every client in this batch gets an error reply
                 import traceback
                 err = traceback.format_exc()
         if err is not None:
             st["errors"] += 1
-            log(f"推理出错：{err}")
+            log(f"inference error: {err}")
         t2 = time.perf_counter()
         i = 0
         for c, q in reqs:
@@ -323,7 +323,7 @@ def serve(engine: InferEngine, path: str, wait_ms: float = 2.0, max_rows: int = 
                 if err is not None:
                     _send(c.sock, T_ERROR, [err.encode()])
                 else:
-                    # 每个请求只回到它自己的最大候选数（与单独前向时的宽度相同）
+                    # each request gets only up to its own max candidate count (same width as a standalone forward)
                     w = max(1, int(np.diff(q.cand_off).max(initial=0)))
                     _send(c.sock, T_INFER, [_RESP.pack(n, w), np.ascontiguousarray(logits[i:i + n, :w]), values[i:i + n]])
             except OSError:
@@ -349,7 +349,7 @@ def serve(engine: InferEngine, path: str, wait_ms: float = 2.0, max_rows: int = 
         th.start()
 
     def launch():
-        """把 pending 组成一批：depth 1 当场算完；depth 2 交给工作线程。"""
+        """Turn pending into a batch: depth 1 computes it immediately; depth 2 hands it to the worker."""
         nonlocal pending
         reqs, pending = pending, []
         t0 = time.perf_counter()
@@ -373,7 +373,7 @@ def serve(engine: InferEngine, path: str, wait_ms: float = 2.0, max_rows: int = 
             if pending and len(inflight) < depth:
                 timeout = max(0.0, first_t + wait - time.perf_counter())
             elif stop is not None:
-                timeout = 0.5       # 工作线程排满时不空转（空转会和工作线程抢 GIL），等它算完的唤醒或新请求
+                timeout = 0.5       # don't spin when the worker is full (spinning contends for the GIL); wait for its wakeup or a new request
             tw = time.perf_counter()
             events = sel.select(timeout)
             st["t_wait"] += time.perf_counter() - tw
@@ -389,7 +389,7 @@ def serve(engine: InferEngine, path: str, wait_ms: float = 2.0, max_rows: int = 
                         conns[id(c)] = c
                         sel.register(s, selectors.EVENT_READ, c)
                     continue
-                if isinstance(key.data, str):       # "wake"：工作线程算完一批
+                if isinstance(key.data, str):       # "wake": the worker finished a batch
                     with contextlib.suppress(BlockingIOError):
                         n_done = len(wake_r.recv(4096))
                         del inflight[:n_done]
@@ -432,7 +432,7 @@ def serve(engine: InferEngine, path: str, wait_ms: float = 2.0, max_rows: int = 
 
 
 class InferClient:
-    """共用推理进程的客户端（同步：一次一个请求）。run(r) → (对数几率 float32[N, W], 价值 float32[N])，W 为这批的最大候选数。"""
+    """Client for the shared inference process (sync: one request at a time). run(r) -> (logits float32[N, W], value float32[N]), W = max candidates in this batch."""
 
     def __init__(self, path: str, timeout: float = 120.0, with_priv: bool = False):
         self.path, self.with_priv = path, with_priv
@@ -455,7 +455,7 @@ class InferClient:
         _send(self.sock, T_INFER, encode_ragged(r, self.with_priv))
         typ, body = _recv_msg(self.sock)
         if typ == T_ERROR:
-            raise RuntimeError("推理进程出错：" + bytes(body).decode("utf-8", "replace"))
+            raise RuntimeError("inference process error: " + bytes(body).decode("utf-8", "replace"))
         n, w = _RESP.unpack_from(body, 0)
         logits = np.frombuffer(body, np.float32, n * w, _RESP.size).reshape(n, w)
         values = np.frombuffer(body, np.float32, n, _RESP.size + 4 * n * w)

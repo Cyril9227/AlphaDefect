@@ -1,9 +1,9 @@
-"""回放播放器用的游戏美术：从本机安装的游戏资源包（.pck）里取卡牌插图、遗物、能力、药水、意图、地图节点和顶栏图标，
-缩小后存成 WebP，放在播放器目录的 assets/ 下（不进仓库；看板公开副本里的那份随回放页推到香港服务器）。已有的文件跳过。
+"""Game art for the replay player: pulls card portraits, relics, powers, potions, intents, map nodes and top-bar icons from the locally installed game pack (.pck),
+downscales them and saves WebP files under the player's assets/ directory (not committed). Existing files are skipped.
 
-  .venv/bin/python tools/replay_assets.py <输出目录>        # 一般由 replay_viewer.py 调用
+  .venv/bin/python tools/replay_assets.py <out_dir>        # normally called by replay_viewer.py
 
-Godot 的纹理（.ctex，非显存压缩）里直接嵌着一张 WebP 或 PNG；图集里的小图按 .tres 里的区域裁剪。
+A Godot texture (.ctex, not GPU-compressed) embeds a WebP or PNG directly; atlas sprites are cropped using the region in the .tres.
 """
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ class Pck:
         return self.f.read(size)
 
     def image(self, png: str) -> Image.Image:
-        """res 路径下的 .png（经 .import 找到导入后的 .ctex）→ 图像。"""
+        """.png at a res path (find the imported .ctex via .import) -> image."""
         if png not in self._img:
             imp = self.read(png + ".import").decode("utf-8")
             ctex = re.search(r'path(?:\.bptc|\.s3tc)?="res://([^"]+\.ctex)"', imp).group(1)
@@ -59,16 +59,16 @@ class Pck:
             w, h = struct.unpack("<II", data[8:16])
             data_format, fmt = struct.unpack("<I", data[36:40])[0], struct.unpack("<I", data[48:52])[0]
             bcn = {17: 1, 18: 2, 19: 3, 22: 7}.get(fmt) if data_format == 0 else None
-            if bcn:   # 显存压缩（图集）：按 4×4 块解码，宽高补到 4 的倍数再裁回
+            if bcn:   # GPU-compressed (atlas): decode 4x4 blocks, pad width/height to a multiple of 4, then crop back
                 pw, ph = (w + 3) // 4 * 4, (h + 3) // 4 * 4
                 self._img[png] = Image.frombytes("RGBA", (pw, ph), data[52:], "bcn", bcn).crop((0, 0, w, h))
-            else:     # 非显存压缩：文件里直接嵌着一张 WebP 或 PNG
+            else:     # not GPU-compressed: the file embeds a WebP or PNG directly
                 k = min(i for i in (data.find(b"RIFF"), data.find(b"\x89PNG")) if i >= 0)
                 self._img[png] = Image.open(io.BytesIO(data[k:])).convert("RGBA")
         return self._img[png]
 
     def sprite(self, tres: str) -> Image.Image:
-        """图集小图（AtlasTexture 的 .tres）→ 裁好的图像。"""
+        """Atlas sprite (AtlasTexture .tres) -> cropped image."""
         t = self.read(tres).decode("utf-8")
         atlas = re.search(r'path="res://([^"]+)"', t).group(1)
         x, y, w, h = (float(v) for v in re.search(r"region = Rect2\(([^)]+)\)", t).group(1).split(","))
@@ -99,11 +99,11 @@ def build(out: Path, vocab: list[str]) -> int:
 
     portraits = {}
     for p in files:
-        # v0.113.0 起新角色愚者的插图在 card_portraits/fool/beta/ 下（多一层，且是显存压缩 BPTC，由 Pck.image 解码）
+        # Since v0.113.0 the new Fool character's portraits live under card_portraits/fool/beta/ (one level deeper, BPTC-compressed, decoded by Pck.image)
         m = re.match(r"images/packed/card_portraits/((?:[a-z_]+/)+)([a-z0-9_]+)\.png\.import$", p)
         if m:
             portraits.setdefault(m.group(2), p.removesuffix(".import"))
-    # 不在图集里的遗物、能力、药水图（v0.113.0 新加的遗物只有 images/relics/<名>.png 或 images/relics/beta/<名>.png）
+    # Relic, power and potion images outside the atlas (relics new in v0.113.0 exist only as images/relics/<name>.png or images/relics/beta/<name>.png)
     loose = {}
     for p in files:
         m = re.match(r"images/(relics|powers|potions)/(?:beta/)?([a-z0-9_]+)\.png\.import$", p)
@@ -122,31 +122,31 @@ def build(out: Path, vocab: list[str]) -> int:
                 put(out / cat.lower() / f"{entry}.webp", lambda: pck.sprite(tres), 96)
             elif (cat.lower() + "s", low) in loose:
                 put(out / cat.lower() / f"{entry}.webp", lambda: pck.image(loose[(cat.lower() + "s", low)]), 96)
-    for p in files:   # 意图（每类第一帧与总图标）、地图节点、Boss 图标、顶栏、能量
+    for p in files:   # intents (first frame of each type and the overall icon), map nodes, boss icons, top bar, energy
         m = re.match(r"images/packed/intents/(intent_[a-z_]+|attack/intent_attack_\d)\.png\.import$", p)
         if m:
             put(out / "intents" / f"{m.group(1).split('/')[-1]}.webp", lambda: pck.image(p.removesuffix(".import")), 96)
         m = re.match(r"images/atlases/ui_atlas\.sprites/(map/icons/map_[a-z_]+|map/placeholder/[a-z_]+|top_bar/top_bar_[a-z]+|card/energy_defect)\.tres$", p)
         if m:
             put(out / "ui" / f"{m.group(1).split('/')[-1]}.webp", lambda: pck.sprite(p), 96)
-        # Boss 图标：用战绩页（run_history）那一套，12 个 Boss 齐全、风格一致。地图上的占位图标（map/placeholder）只有 8 个，
-        # 祭典兽、女王、贪食者的地图节点是骨骼动画，没有静态图（2026-10-27 回放里这三个 Boss 的图标显示不出来）
+        # Boss icons: use the run_history set (all 12 bosses, consistent style). The map placeholder icons (map/placeholder) cover only 8;
+        # the map nodes of three bosses are skeletal animations with no static image
         m = re.match(r"images/ui/run_history/([a-z_]+_boss)\.png\.import$", p)
         if m:
             put(out / "ui" / f"{m.group(1)}.webp", lambda: pck.image(p.removesuffix(".import")), 96)
         m = re.match(r"images/atlases/ui_atlas\.sprites/map/ancients/(ancient_node_[a-z]+)\.tres$", p)
         if m:
             put(out / "ui" / f"{m.group(1)}.webp", lambda: pck.sprite(p), 96)
-        # 诺奴佩普的地图节点不在图集里，只有单独的图（2026-11-06 看板的先古遗物分享图缺这个图标）
+        # Neow's map node is not in the atlas, only a standalone image
         m = re.match(r"images/packed/map/ancients/(ancient_node_[a-z]+)\.png\.import$", p)
         if m and not (out / "ui" / f"{m.group(1)}.webp").exists():
             put(out / "ui" / f"{m.group(1)}.webp", lambda: pck.image(p.removesuffix(".import")), 96)
-    # 分职业的遗物图（美味饼干等，图集里是 <遗物>_<职业>，没有不带职业的那张）：存成 relic/<遗物>_<职业>.webp，分享图按角色取
+    # Per-class relic images (atlas names are <relic>_<class>, with no class-less version): saved as relic/<relic>_<class>.webp; share images pick by character
     for p in files:
         m = re.match(r"images/atlases/relic_atlas\.sprites/([a-z0-9_]+)_(defect|ironclad|necro|regent|silent)\.tres$", p)
         if m:
             put(out / "relic" / f"{m.group(1).upper()}_{m.group(2).upper()}.webp", lambda: pck.sprite(p), 96)
-    # 卡牌分享图（tools/share_images.py）的费用角标：各职业的能量球（2026-11-10 起补齐五个职业，故障机器人的图用蓝球）与星辰图标
+    # Cost badges for card share images (tools/share_images.py): each class's energy orb (Defect uses the blue orb) and the star icon
     for ch in ("regent", "defect", "silent", "ironclad", "necrobinder"):
         put(out / "share" / f"energy_{ch}.webp", lambda ch=ch: pck.sprite(f"images/atlases/ui_atlas.sprites/card/energy_{ch}.tres"), 96)
     put(out / "share" / "star_icon.webp", lambda: pck.image("images/packed/sprite_fonts/star_icon.png"), 96)

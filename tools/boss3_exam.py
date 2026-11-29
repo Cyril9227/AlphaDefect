@@ -1,14 +1,14 @@
-"""双 Boss 诊断卷（2026-10-29 起，决策记录 197）：冻结千种子复测里打到第三幕第一个 Boss 的局面，连打两个 Boss，按题配对比较不同版本。
+"""Double-boss diagnostic exam: positions from frozen 1000-seed re-tests that reached the first act 3 boss; fight both bosses back to back and compare versions per question.
 
-旧的固定考卷（exam.json，第二幕、第三幕 Boss 战前各 256 个单场题）分不清“攒下的资源更多”和“同样资源下更会打”，也没有连打，
-已停用。这套题取自同一版本千种子复测的整局（tools/ability_test.py 记下的 boss3 项：第三幕第一个 Boss 开打前的快照与两个 Boss），
-按六种 Boss 顺序 × 入场血量三档 × 药水两档分层抽题，每层最多 --per 题；每题换一个固定种子，连打两个 Boss（与训练的连打练习同一规格）。
+The old fixed exam (exam.json, 256 single fights before each of the act 2 and act 3 bosses) could not separate "saved more resources" from "plays better with the same resources" and had no back-to-back fights,
+so it is retired. These questions come from full games of a single version's 1000-seed re-test (the boss3 entry recorded by tools/ability_test.py: a snapshot before the first act 3 boss plus both bosses),
+stratified by boss order (6) x entry HP (3 bands) x potions (2 bands), at most --per per stratum; each question gets a fixed fresh seed and fights both bosses (same spec as the back-to-back training drill).
 
-  python3 tools/boss3_exam.py build 复测目录 [--per 12] [--out ~/.local/share/sls2/boss3_exam.json]
-  .venv/bin/python -I tools/boss3_exam.py run --ckpt 检查点.pt --exam 考卷.json --out 结果.jsonl [--envs 40] [--device cuda]
-  python3 tools/boss3_exam.py compare 结果A.jsonl 结果B.jsonl [--exam 考卷.json]
+  python3 tools/boss3_exam.py build RETEST_DIR [--per 12] [--out ~/.local/share/sls2/boss3_exam.json]
+  .venv/bin/python -I tools/boss3_exam.py run --ckpt CKPT.pt --exam EXAM.json --out RESULTS.jsonl [--envs 40] [--device cuda]
+  python3 tools/boss3_exam.py compare A.jsonl B.jsonl [--exam EXAM.json]
 
-结果每题一行：题号、输赢（两场都赢）、有没有打到第二场；compare 按题配对（只一边赢的题数与符号检验），并按 Boss 顺序、血量档分开。
+One line per question: id, win (both fights won), whether the second fight was reached. compare pairs by question (count of one-sided wins, sign test), split by boss order and HP band.
 """
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ def hp_bin(f: float) -> str:
 
 
 def cell(it: dict) -> tuple[str, str, str]:
-    nxt = it["next_encounter"].removeprefix("ENCOUNTER.")     # 头部给的是词表键（带前缀），规格里照训练的连打练习原样用
+    nxt = it["next_encounter"].removeprefix("ENCOUNTER.")     # the header gives a vocab key (prefixed); the spec uses it bare, as the training drill does
     return f'{it["encounter"]} -> {nxt}', hp_bin(it["hp_frac"]), "Potions 0-1" if (it["potions"] or 0) <= 1 else "Potions >=2"
 
 
@@ -88,7 +88,7 @@ def run(a) -> None:
             return None
         spec = {**e["spec"], "seed": f"{e['spec']['seed']}R{a.reseed}"} if a.reseed is not None else e["spec"]
         return {"mode": "combat", "spec": spec, "tag": e["id"]}, MODE_COMBAT, "exam"
-    # 模式一致性对照（决策记录 204）：--mode-as run 让网络把这些 Boss 战当成整局里的来看（引擎照常按战斗练习打），--mode-cmp 每步再用另一种模式算一遍做比较
+    # Mode consistency check: --mode-as run makes the network see these boss fights as part of a full run (the engine still plays them as a combat drill); --mode-cmp also scores every step in the other mode for comparison
     modes = {"combat": MODE_COMBAT, "run": MODE_RUN}
     pol = {**({"mode_as": modes[a.mode_as]} if a.mode_as else {}), **({"mode_cmp": modes[a.mode_cmp]} if a.mode_cmp else {}),
            **({"merge": True} if a.merge_equiv else {})}
@@ -108,7 +108,7 @@ def load(p: str) -> dict[int, dict]:
 
 
 def sign_p(x: int, y: int) -> float:
-    """双侧符号检验（只一边赢的题）。"""
+    """Two-sided sign test (questions only one side won)."""
     n = x + y
     if n == 0:
         return 1.0

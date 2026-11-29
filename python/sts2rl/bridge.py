@@ -1,14 +1,14 @@
-"""双机协同：远程采集机（A）把轨迹送给主线的学习进程（B），并从 B 取最新权重（2026-10-28 起，决策记录 155）。
+"""Two-machine setup: a remote collector (A) sends trajectories to the main learner (B) and fetches the latest weights from B (since 2026-10-28, decision record 155).
 
-- B（学习机）：train.py 在 cfg.bridge_port > 0 时起 BridgeServer，只监听 cfg.bridge_bind（内网地址），连接先发 32 字节口令
-  （cfg.bridge_token_file 里的十六进制串，两台机器上各放一份，不进仓库），再发一个字节表明用途：
-    b"T"：轨迹流——之后连续发送帧，每帧解码成轨迹字典，放进学习进程取数的队列（与本机采集进程的轨迹完全同等对待）；
-    b"W"：权重——客户端发 8 字节“我手上的版本”，服务端等到有更新的版本，回发 [版本 8 字节][长度 8 字节][权重文件原样字节]。
-- A（采集机）：tools/remote/remote_actors.py 起若干采集进程（sts2rl.actor.run_actor，代码不改），一个线程把权重写到本机
-  /dev/shm 的权重文件（采集进程照常每秒查一次），一个线程把采集进程的轨迹编码后送给 B。
-- 编码不用 pickle（网络上的 pickle 能执行任意代码）：轨迹字典 → JSON 结构 + 一串 numpy 数组的原始字节，数组按 dtype/shape 还原，
-  Ragged 按字段还原；整帧用 zlib 1 级压缩。B 只解码数组与基本类型，不会执行任何代码。
-帧格式：b"SLS2" + 头长度（8 字节）+ 负载长度（8 字节）+ 头（JSON）+ 负载（zlib 压缩的数组字节）。
+- B (learner): train.py starts BridgeServer when cfg.bridge_port > 0, listening only on cfg.bridge_bind (LAN address). A connection first sends a 32-byte token
+  (hex string in cfg.bridge_token_file, one copy on each machine, not committed), then one byte for its purpose:
+    b"T": trajectory stream -- consecutive frames, each decoded to a trajectory dict and put on the learner's input queue (treated exactly like local actor trajectories);
+    b"W": weights -- the client sends 8 bytes "version I have"; the server waits for a newer version and replies [version 8 bytes][length 8 bytes][raw weight file bytes].
+- A (collector): tools/remote/remote_actors.py starts actors (sts2rl.actor.run_actor, unchanged); one thread writes weights to a local
+  /dev/shm weight file (actors poll it every second as usual), another encodes actor trajectories and sends them to B.
+- No pickle on the wire (pickle can execute arbitrary code): trajectory dict -> JSON structure + raw bytes of numpy arrays, restored by dtype/shape,
+  Ragged restored per field; whole frame zlib level-1 compressed. B decodes only arrays and basic types and never executes code.
+Frame format: b"SLS2" + header length (8 bytes) + payload length (8 bytes) + header (JSON) + payload (zlib-compressed array bytes).
 """
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ from .features import Ragged
 MAGIC = b"SLS2"
 _RAGGED_FIELDS = [f.name for f in fields(Ragged)]
 _ALLOWED_DTYPES = {"bool", "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "float16", "float32", "float64"}
-MAX_FRAME = 512 << 20      # 单帧上限（一局整局约几 MB），防止对端发来畸形长度
+MAX_FRAME = 512 << 20      # per-frame limit (a full run is a few MB); guards against malformed lengths from the peer
 
 
 def load_token(path: str) -> bytes:
@@ -39,7 +39,7 @@ def load_token(path: str) -> bytes:
     return tok
 
 
-# ---------------------------------------------------------------- 编码
+# ---------------------------------------------------------------- Encoding
 def encode(obj) -> bytes:
     arrays: list[np.ndarray] = []
 
@@ -115,9 +115,9 @@ def recv_frame(sock: socket.socket):
     return decode(_recv_exact(sock, hl), _recv_exact(sock, pl)), 20 + hl + pl
 
 
-# ---------------------------------------------------------------- B：服务端
+# ---------------------------------------------------------------- B: server
 class BridgeServer:
-    """学习进程里的桥：收远程轨迹放进 put(item)（阻塞即反压），向远程发最新权重文件。stats() 给日志用。"""
+    """Bridge in the learner: puts remote trajectories via put(item) (blocking = backpressure) and sends the latest weight file to remotes. stats() is for logging."""
 
     def __init__(self, bind: str, port: int, token: bytes, put, weights_path: Path):
         self.token, self.put, self.weights_path = token, put, Path(weights_path)
@@ -170,7 +170,7 @@ class BridgeServer:
                             raise ValueError("Frame does not contain a trajectory")
                     except (ConnectionError, OSError):
                         raise
-                    except Exception as e:      # 坏帧：记下来、断开（对端会重连），不影响学习
+                    except Exception as e:      # bad frame: log it and disconnect (the peer reconnects); learning is unaffected
                         with self.lock:
                             self.n_bad += 1
                         print(f"Bridge: disconnecting {addr[0]} due to an invalid frame: {e}", flush=True)
@@ -197,7 +197,7 @@ class BridgeServer:
                 pass
 
 
-# ---------------------------------------------------------------- A：客户端
+# ---------------------------------------------------------------- A: client
 def _connect(host: str, port: int, token: bytes, role: bytes) -> socket.socket:
     s = socket.create_connection((host, port), timeout=30)
     s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -207,7 +207,7 @@ def _connect(host: str, port: int, token: bytes, role: bytes) -> socket.socket:
 
 
 def weights_loop(host: str, port: int, token: bytes, path: Path, stop: threading.Event, status: dict) -> None:
-    """一直从 B 取最新权重，原子地写到 path（采集进程照常读这个文件）。断线就重连。"""
+    """Continuously fetch the latest weights from B and write them atomically to path (actors read this file as usual). Reconnects on disconnect."""
     have = -1
     while not stop.is_set():
         try:
@@ -228,7 +228,7 @@ def weights_loop(host: str, port: int, token: bytes, path: Path, stop: threading
 
 
 def traj_loop(host: str, port: int, token: bytes, q, stop: threading.Event, status: dict) -> None:
-    """从本机采集进程的队列取轨迹，编码后送给 B。断线时停下来重连（采集进程会被队列反压挡住）。"""
+    """Take trajectories from the local actor queue, encode and send them to B. On disconnect, pause and reconnect (actors are held back by queue backpressure)."""
     pending = None
     while not stop.is_set():
         try:
@@ -240,8 +240,8 @@ def traj_loop(host: str, port: int, token: bytes, q, stop: threading.Event, stat
                         item = q.get(timeout=1.0)
                     except Exception:
                         continue
-                    if item[0] != "traj":       # 采集进程出错：记在本机，不送给 B（否则 B 的学习进程会因此退出）
-                        status["actor_err"] = f"{time.strftime('%H:%M:%S')} 采集进程 {item[1]}：{str(item[2])[-300:]}"
+                    if item[0] != "traj":       # actor error: record locally, do not send to B (it would make B's learner exit)
+                        status["actor_err"] = f"{time.strftime('%H:%M:%S')} actor {item[1]}: {str(item[2])[-300:]}"
                         status.setdefault("actor_errs", 0); status["actor_errs"] += 1
                         continue
                     pending = encode(item)

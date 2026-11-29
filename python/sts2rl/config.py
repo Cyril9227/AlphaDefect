@@ -1,4 +1,4 @@
-"""训练配置。所有规模参数都可在命令行覆盖，便于在租用机上按标定结果调整。"""
+"""Training configuration. All scale parameters can be overridden on the command line, to tune on rented machines from calibration results."""
 from __future__ import annotations
 
 import argparse
@@ -9,13 +9,13 @@ from dataclasses import dataclass, field
 from .model import ModelConfig
 
 
-# 人类 A10 Defect 赢局在第 0–49 层的平均牌数（knowledgedemon.com/api/analytics/deck-size-curve，赢局 799 局，第 49 层只有 7 局）
+# Mean deck size of human A10 Defect wins on floors 0-49 (knowledgedemon.com/api/analytics/deck-size-curve, 799 winning runs; only 7 reach floor 49)
 DECK_SIZE_REF = (11.7, 12.6, 13.2, 13.9, 14.7, 15.3, 15.8, 16.3, 16.7, 16.7, 17.2, 17.7, 18.2, 18.9, 19.5, 19.5, 20.5, 20.3, 21.0, 21.6,
                  22.1, 22.7, 23.3, 23.7, 24.1, 23.9, 24.3, 24.7, 25.1, 25.7, 26.3, 26.4, 27.2, 27.4, 27.9, 28.5, 29.0, 29.5, 30.0, 30.3,
                  30.3, 30.7, 31.3, 31.6, 32.2, 32.8, 33.1, 33.1, 33.1, 33.6)
 
 
-# 各角色的牌组规模参考（牌组势能 deck_over_coef 用）；没有人类数据的角色退回故障机器人的（deck_over_coef 为 0 时用不到，储君训练即如此）
+# Deck-size reference per character (for deck_over_coef); characters without human data fall back to Defect's (unused when deck_over_coef is 0, as in Regent training)
 DECK_SIZE_REFS = {"DEFECT": DECK_SIZE_REF}
 
 
@@ -26,90 +26,90 @@ def deck_size_ref(character: str) -> tuple:
 @dataclass
 class TrainConfig:
     run_dir: str = "runs/defect_combat"
-    # 角色（2026-11-06 起可配，储君观测调研.md）：整局、战斗课程、评测、求解器导出都用它；卡池、遗物池、药水池按角色取（curriculum.CurriculumConfig.for_character）。
-    # 储君的帧是观测格式 20（引擎按角色定），模型要 n_zones ≥ 19（已知牌堆顶的区域 16–18）
+    # Character (configurable since 2026-11-06): used by full runs, combat curriculum, eval and solver export; card, relic and potion pools are per character (curriculum.CurriculumConfig.for_character).
+    # Regent frames use observation format 20 (chosen by the engine per character); the model needs n_zones >= 19 (known draw-pile top zones 16-18)
     character: str = "DEFECT"
-    # 规模（租用机上按 calibrate.py 的结果设置）
-    actors: int = 2                 # 采集进程数
-    envs_per_actor: int = 6         # 每个采集进程管理的引擎进程数
-    actor_device: str = "cpu"       # 采集进程的推理设备：cpu 或 cuda
-    learner_device: str = "cpu"     # 学习进程的设备
-    actor_threads: int = 1          # 采集进程的 torch 线程数（CPU 推理时）
+    # Scale (set on rented machines from calibrate.py results)
+    actors: int = 2                 # number of actor processes
+    envs_per_actor: int = 6         # engine processes per actor
+    actor_device: str = "cpu"       # actor inference device: cpu or cuda
+    learner_device: str = "cpu"     # learner device
+    actor_threads: int = 1          # actor torch threads (for CPU inference)
     learner_threads: int = 4
-    infer_wait_ms: float = 2.0      # 采集进程凑批的最长等待
+    infer_wait_ms: float = 2.0      # max wait for actor batching
     # PPO
     gamma: float = 1.0
     lam: float = 0.95
     clip: float = 0.2
     epochs: int = 3
-    batch_steps: int = 16384        # 每次更新使用的决策数
+    batch_steps: int = 16384        # decisions per update
     minibatch: int = 2048
-    # 梯度累积（决策记录 225）：每 grad_accum 个小批累积一次梯度再走一步优化，有效小批量 = minibatch × grad_accum；显存与每样本计算量不变。
-    # Adam 的噪声温度约为 学习率 ÷ √有效小批量（Malladi 等 2022），学习率不变时累积 ×2 约等于把噪声温度降到 0.71 倍
+    # Gradient accumulation (decision record 225): accumulate grad_accum minibatches per optimizer step; effective minibatch = minibatch x grad_accum, memory and per-sample compute unchanged.
+    # Adam's noise temperature is about lr / √(effective minibatch) (Malladi et al. 2022), so at fixed lr, x2 accumulation lowers it to ~0.71x
     grad_accum: int = 1
     lr: float = 3e-4
-    # 参数的指数滑动平均（决策记录 223）：学习端每版更新后 ema ← d·ema + (1 − d)·当前参数，随权重文件发布（ema_state）、随检查点保存（ema）；
-    # 采集照用当前参数，评测打开 eval_use_ema 时用它。0 为不做。0.998 约等于最近 500 版的平均
+    # Parameter EMA (decision record 223): after each learner version ema <- d·ema + (1 − d)·params, published in the weight file (ema_state) and saved in checkpoints (ema);
+    # actors use the current params; eval uses the EMA with eval_use_ema. 0 disables. 0.998 ~ average of the last 500 versions
     ema_decay: float = 0.0
-    # 优化器（储君决策记录第 25 条）："adam" 为原来的；"muon" 时隐藏层的二维权重（编码器的注意力与前馈、各头的隐藏层、中间投影，
-    # 见 sts2rl/muon.py 的 select）改用 Muon，其余参数照旧 Adam。muon_lr 按 Liu 等 2025 的口径：更新 = muon_lr × 0.2·√max(行, 列) × 正交化的动量，
-    # 每步均方根约 0.2 × muon_lr；None 时同 lr。动量 muon_momentum（插值式、Nesterov），Newton–Schulz 迭代 muon_ns_steps 次。
-    # 第一次切到 Muon 时动量接着 Adam 的一阶矩；之后存进检查点的 muon
+    # Optimizer (Regent decision record 25): "adam" is the original; with "muon", hidden 2D weights (encoder attention and FFN, head hidden layers, intermediate projections,
+    # see select in sts2rl/muon.py) use Muon, other params stay on Adam. muon_lr follows Liu et al. 2025: update = muon_lr x 0.2·√max(rows, cols) x orthogonalized momentum,
+    # per-step RMS ~0.2 x muon_lr; None means same as lr. Momentum muon_momentum (interpolated, Nesterov), muon_ns_steps Newton-Schulz iterations.
+    # On first switch to Muon, momentum continues from Adam's first moment; afterwards it is checkpointed as muon
     optimizer: str = "adam"
     muon_lr: float | None = None
     muon_momentum: float = 0.95
     muon_nesterov: bool = True
     muon_ns_steps: int = 5
-    opt_warmup: int = 50           # 检查点不带优化器状态（模型扩容）时，学习率逐步升上去的更新次数
+    opt_warmup: int = 50           # LR warmup updates when the checkpoint has no optimizer state (model scale-up)
     ent_coef: float = 0.01
-    # 局外决策（选路线、抓牌、事件、商店、休息处）的熵系数，其余步仍用 ent_coef（2026-10-25 起）。
-    # 局外策略几乎是确定的（熵约 0.16，全部决策约 0.72）：从不跳过抓卡、休息处从不升级、商店从不删卡，
-    # 不去试别的选项，单独的局外价值头也学不到它们更好
+    # Entropy coefficient for out-of-combat decisions (route, card pick, event, shop, rest site); other steps use ent_coef (since 2026-10-25).
+    # The out-of-combat policy was nearly deterministic (entropy ~0.16 vs ~0.72 overall): never skipping cards, never upgrading at rest sites, never removing in shops,
+    # never trying alternatives, so the separate out-of-combat value head could not learn they were better
     ent_coef_macro: float = 0.05
-    # 地图决策（选路）的熵系数，None 沿用 ent_coef_macro；ent_map_until 为生效到第几版（不含），之后自动回到 ent_coef_macro，None 为一直生效。
-    # 2026-10-27 用户决定：路线摘要上线后两条线临时调到 0.05、持续 750 版，让模型多试不同路线
+    # Entropy coefficient for map (route) decisions, None = ent_coef_macro; ent_map_until is the version it applies until (exclusive), then reverts to ent_coef_macro; None = always.
+    # Temporarily raised to 0.05 for 750 versions after route summaries launched (2026-10-27) to encourage route variety
     ent_coef_map: float | None = None
     ent_map_until: int | None = None
-    # 局外决策的强制探索（2026-10-28 起，决策记录 167）：整局训练里的局外决策按类别以 explore_probs 的概率不按策略选，
-    # 改为在其他合法选项里均匀随机选一个（古神三选一只在带遗物的选项里选）。熵奖励对选中率接近 0 的选项几乎没有梯度，
-    # 只有真去试，价值网络才见得到“拿了这件遗物、这张牌”之后的局面。被改的那一步是离策略的：不进策略梯度、价值目标取原值，
-    # 前面各步的优势在这一步截断（用这一步的价值估计自举）。类别：ancient、card_reward、shop、rest、event、card_select、map；
-    # 空字典为关闭。explore_until 为生效到第几版（不含），None 为一直生效
+    # Forced exploration of out-of-combat decisions (since 2026-10-28, decision record 167): in full-run training, out-of-combat decisions per category ignore the policy with prob explore_probs
+    # and pick uniformly among other legal options (Ancient three-choice only among relic options). The entropy bonus gives almost no gradient to options chosen ~0% of the time;
+    # only actually trying them lets the value network see states after "taking this relic / card". Swapped steps are off-policy: excluded from the policy gradient, value target uses the original value,
+    # and earlier advantages are truncated there (bootstrapping from this step's value). Categories: ancient, card_reward, shop, rest, event, card_select, map;
+    # empty dict = off. explore_until is the version it applies until (exclusive), None = always
     explore_probs: dict = field(default_factory=dict)
-    # 改选换成哪一项（决策记录 202）：{类别: [温度 T, 均匀份额 ε]} 的类别不再均匀挑，替代项按 (1 − ε)·π^(1/T) 归一 + ε·均匀 抽，
-    # 多落在策略排第二、第三的选项上，比率 π/μ 不再那么极端；ε 留给策略几乎不选的选项。不在表里的类别照旧均匀挑；空字典为全部均匀
+    # Swap target choice (decision record 202): categories in {category: [temperature T, uniform share ε]} draw the replacement from (1 − ε)·π^(1/T) normalized + ε·uniform instead of uniformly,
+    # landing mostly on the policy's 2nd/3rd choices so π/μ ratios are less extreme; ε covers options the policy almost never picks. Other categories stay uniform; empty dict = all uniform
     explore_temper: dict = field(default_factory=dict)
     explore_until: int | None = None
-    # 改选纳入行为分布（决策记录 197）：采集端在会改选的界面上按行为分布 μ 记出手概率（actor.explore_logmu），学习端比率用 π_新 / μ，
-    # 改选的步正常进策略梯度、价值目标用实际回报（前面各步的优势仍在改选处截断）。False 为原来的办法
+    # Include swaps in the behaviour distribution (decision record 197): actors record action probs under μ on swappable screens (actor.explore_logmu), the learner uses π_new / μ ratios,
+    # swapped steps enter the policy gradient normally with actual returns as value targets (earlier advantages still truncated at swaps). False = the original approach
     explore_offpolicy: bool = False
-    # 战斗里的定向强制探索（决策记录 238）：{牌: {房间: 概率}}，房间为 Boss、Elite、Monster；空字典为关闭，行为与原来完全相同。
-    # 每个回合只在第一个“名单牌有能打的出牌候选”的战斗决策抽一次签：候选里每张牌独立以自己的概率举手，有人举手就在举手的牌里均匀选一张；
-    # 策略抽中的已经是名单牌时不改。名单牌要求只有一个出牌候选（有目标的牌、手里有两张同名的都不算）。行为分布见 actor.combat_explore_logmu，
-    # 必须同时开 explore_offpolicy（否则采集端与学习端都拒绝启动）。combat_explore_gate：门关时这一回合不改，loss_frac 为“现在结束回合预计掉血”
-    # 不低于当前生命的这个比例，kill 为本回合能杀光全部敌人。combat_explore_until 为生效到第几版（不含）；combat_explore_cut 为在战斗改选处截断前面的优势（默认不截断）
+    # Directed forced exploration in combat (decision record 238): {card: {room: prob}}, rooms Boss, Elite, Monster; empty dict = off, behaviour identical to before.
+    # One draw per turn at the first combat decision where a listed card has a playable candidate: each such card independently raises with its prob, and if any raise one is picked uniformly;
+    # no swap if the policy already sampled a listed card. Listed cards need exactly one play candidate (targeted cards or duplicates in hand excluded). Behaviour distribution: actor.combat_explore_logmu;
+    # requires explore_offpolicy (actors and learner refuse to start otherwise). combat_explore_gate: no swap this turn when gated; loss_frac = "expected HP loss if ending turn now"
+    # >= this fraction of current HP, kill = all enemies killable this turn. combat_explore_until = version it applies until (exclusive); combat_explore_cut truncates earlier advantages at combat swaps (off by default)
     combat_explore: dict = field(default_factory=dict)
     combat_explore_gate: dict = field(default_factory=lambda: {"loss_frac": 0.5, "kill": True})
     combat_explore_until: int | None = None
     combat_explore_cut: bool = False
     vf_coef: float = 0.5
     max_grad_norm: float = 1.0
-    # 只读价值诊断：独立哈希抽样，不消费训练 RNG，不改 loss/目标/优化器。
+    # Read-only value diagnostics: independent hash sampling, no training RNG consumed, no change to loss / targets / optimizer.
     value_probe: bool = False
-    value_probe_every: int = 20          # 每多少次更新记录分层矩并重评小样本；启动首批也记录
-    value_probe_samples: int = 128       # 当前/旧/去特权预测比较的局外样本数（另取 1/4 战斗步）
-    value_probe_grad_every: int = 200    # 只读共享梯度探针；启动首批也记录
-    value_probe_episode_frac: float = 0.02  # 另存完整奖励时间轴与局外原始观测的整局比例
-    value_probe_max_gb: float = 8.0      # 远端未搬回的 NPZ 上限；满时暂停 NPZ，矩统计仍继续
-    learner_bf16: bool = True       # 学习时前向用 bf16 混合精度：实测快约 23%，概率比偏差平均 0.2%、p99 1.5%（远小于裁剪 0.2）
-    # 学习端提速（2026-10-27，决策记录 144）：learner_fast 打开打包变长注意力与 index_select（PolicyValueNet.fast，数学等价）；
-    # learner_compile 再对 PPO 小批循环里的前向套 torch.compile（dynamic=True，进程启动后第一遍多约 30 秒编译）。
-    # 3090 上用 B 导出的真实数据离线测：两项合起来每遍快约 1.5–1.7 倍。默认关，与原实现完全一样
+    value_probe_every: int = 20          # log stratified moments and re-evaluate a small sample every N updates; also at the first batch
+    value_probe_samples: int = 128       # out-of-combat samples for current / old / de-privileged prediction comparison (plus 1/4 as many combat steps)
+    value_probe_grad_every: int = 200    # read-only shared-gradient probe; also at the first batch
+    value_probe_episode_frac: float = 0.02  # fraction of full runs saving the full reward timeline and raw out-of-combat observations
+    value_probe_max_gb: float = 8.0      # cap on NPZs not yet pulled from remote; NPZ writing pauses when full, moment stats continue
+    learner_bf16: bool = True       # bf16 autocast in the learner forward: measured ~23% faster, prob-ratio deviation 0.2% mean, 1.5% p99 (far below the 0.2 clip)
+    # Learner speedup (2026-10-27, decision record 144): learner_fast enables packed variable-length attention and index_select (PolicyValueNet.fast, mathematically equivalent);
+    # learner_compile also wraps the PPO minibatch forward in torch.compile (dynamic=True, ~30 s extra compile on the first pass).
+    # Offline on a 3090 with real data exported from B: together ~1.5-1.7x faster per pass. Off by default, identical to the original
     learner_fast: bool = False
     learner_compile: bool = False
-    collate_workers: int = 1        # 学习时组批的线程数（2026-10-28，决策记录 158）：去掉主机同步后学习快了，单线程组批跟不上，主线程每批等约 1.2 秒
-    target_kl: float = 0.02         # 一遍训练后近似 KL 超过 1.5 倍此值就停止本轮更新
-    max_policy_lag: int = 3         # 轨迹的策略版本比当前落后超过这个数就丢弃
+    collate_workers: int = 1        # learner collation threads (2026-10-28, decision record 158): after removing host syncs, single-threaded collation couldn't keep up (main thread waited ~1.2 s per batch)
+    target_kl: float = 0.02         # stop this round of updates if approx KL after a pass exceeds 1.5x this
+    max_policy_lag: int = 3         # drop trajectories whose policy version lags the current one by more than this
     # Grouped Act-3 boss practice. Zero keeps the existing PPO behavior.
     grpo_group_size: int = 0
     grpo_practice_fraction: float = 1.0
@@ -118,334 +118,332 @@ class TrainConfig:
     grpo_gae_mix: float = 0.0
     grpo_policy_as_run: bool = False
     act3_boss_practice: bool = False
-    # 主线 B 上 3 → 6（第 77,622 版起，决策记录 177，用户：第一幕只有约 84% 入训，要推到 95–99%）：改之前近 300 版各幕入训都只有约 79%，
-    # 被排除的几乎全是 B 本机采集进程的步（本机送来的约 56% 入训，A 送来的 99%）。落后的步仍按采集时的旧对数概率算概率比并截断
-    # （PPO 本来就这样处理离策略），学习端的速度不变。收到时落后几版的分布记在 lag_hist、run_lag_act
-    # 整局分段提交（2026-10-28，决策记录 169）：整局没送出的部分满这么多步后，在下一个选路线决策前切一段先送，
-    # 下一段第一步的价值作自举。原来整局打完才送，长局开头的步大多排到过旧（第一幕只有约 34% 入训）。None 为整局打完才送
+    # Raised 3 -> 6 on mainline B (from v77,622, decision record 177) to train on 95-99% of act 1 steps instead of ~79%;
+    # the excluded steps were almost all from B's local actors. Stale steps still use their old log probs for clipped ratios
+    # (standard PPO off-policy handling), with no learner slowdown. Lag at receipt is logged in lag_hist, run_lag_act
+    # Full-run segment submission (2026-10-28, decision record 169): once the unsent part of a run reaches this many steps, cut and send a segment before the next route decision,
+    # bootstrapping from the next segment's first value. Sending only at run end made early steps of long runs mostly stale (only ~34% of act 1 trained). None = send at run end
     run_segment_steps: int | None = None
-    queue_steps: float = 1.5        # 轨迹队列容量（以 batch_steps 的倍数计）；满时采集进程暂停，避免产生会被丢弃的数据
-    # 主线 B 上 1.5 → 0.75（第 78,004 版起，决策记录 178）：开双机协同时本机采集的轨迹要先后排两道这么大的队列（采集队列、取数缓冲），
-    # A 的只排后一道，本机的步因此常落后 4–8 版；减半后整局各幕入训 92.7% → 100%，学习端每版从 3.50 秒变成 3.30 秒
-    # 双机协同时本机采集队列只留这么多条（决策记录 197：本机轨迹先过这一级、再过取数缓冲，远程的只过后一级；
-    # 实测本机送出时只落后 0–2 版，过旧都出在排队上）。None 为按 queue_steps 算
+    queue_steps: float = 1.5        # trajectory queue capacity (multiples of batch_steps); actors pause when full to avoid producing data that would be dropped
+    # Lowered 1.5 -> 0.75 on mainline B (from v78,004, decision record 178): with the two-machine bridge, local trajectories queue twice (actor queue, fetch buffer)
+    # while A's queue once, so local steps often lagged 4-8 versions; halving raised per-act training share from 92.7% to 100% and cut learner time per version from 3.50 s to 3.30 s
+    # Local actor queue size with the bridge on (decision record 197: local trajectories pass this stage and the fetch buffer, remote ones only the latter;
+    # local sends lagged only 0-2 versions, staleness came from queueing). None = derived from queue_steps
     local_queue_items: int | None = None
-    queue_item_steps: int = 50      # 队列按条数限容，这是换算用的每条轨迹平均步数（实测每局约 50 步；原来按 16 算，队列实际能囤约 4.7 批，4090 机上 44% 的步数排到过旧被丢）
-    prefetch_steps: float = 0.0     # 学习进程后台预取的轨迹量（以 batch_steps 的倍数计），取轨迹与学习重叠；0 为关闭（主线程直接从队列取）。
-                                    # 4090 机实测：取数时间 1.26→0.95 秒，但学习线程争 GIL，学习 2.67→3.05 秒，总体略慢，所以默认关
-    # 中途开局（技术路线第十四节，2026-10-26）：整局按比例从第一层、第二幕开头、第三幕开头开始。开幕快照取自本采集进程
-    # 正常整局换幕时导出的（引擎 ActStart），每幕留 act_start_pool 份，池子还空时退回从第一层开。默认全部从第一层开（关闭）
+    queue_item_steps: int = 50      # the queue is capped by item count; this is the assumed mean steps per trajectory (measured ~50; the old value of 16 let the queue hold ~4.7 batches, and 44% of steps on the 4090 machine went stale)
+    prefetch_steps: float = 0.0     # trajectories the learner prefetches in the background (multiples of batch_steps), overlapping fetch and learning; 0 = off (main thread reads the queue directly).
+                                    # Measured on the 4090: fetch 1.26 -> 0.95 s but GIL contention raised learning 2.67 -> 3.05 s, slightly slower overall, so off by default
+    # Mid-run starts (section 14 of the technical roadmap, 2026-10-26): full runs start from floor 1, act 2 start or act 3 start by these probabilities. Act-start snapshots come from this actor's
+    # own act transitions (engine ActStart), act_start_pool per act; falls back to floor 1 while the pool is empty. Default: all from floor 1 (off)
     run_start_probs: list = field(default_factory=lambda: [1.0, 0.0, 0.0])
     act_start_pool: int = 200
-    actor_nice: int = 5             # 采集进程与引擎的 nice 增量（学习进程不变），CPU 吃满时让学习先跑
-    # 奖励（战斗模式）：胜 +1、负 -1，加上血量变化与药水消耗
+    actor_nice: int = 5             # nice increment for actors and engines (learner unchanged), so the learner runs first when CPU is saturated
+    # Rewards (combat mode): win +1, loss -1, plus HP change and potion use
     win_reward: float = 1.0
     lose_reward: float = -1.0
-    hp_coef: float = 1.0            # × (结束血量 − 开始血量) / 最大生命
-    potion_coef: float = 0.05       # 每用一瓶药水的代价（战斗课程；Boss 战不扣，见 actor._finish）
-    # 整局（A10 Defect）：每个采集进程中这一比例的引擎打整局，其余打战斗课程。
-    # 0.3 → 0.5（构筑训练起）：战斗课程已稳定，重心移到整局里的路线、抓牌、事件、商店
+    hp_coef: float = 1.0            # x (end HP − start HP) / max HP
+    potion_coef: float = 0.05       # cost per potion used (combat curriculum; not charged in Boss fights, see actor._finish)
+    # Full runs (A10 Defect): this fraction of each actor's engines plays full runs, the rest the combat curriculum.
+    # 0.3 -> 0.5 (since build training): the combat curriculum was stable, so focus moved to routes, card picks, events and shops in full runs
     run_fraction: float = 0.5
-    floor_reward: float = 0.02      # 每多到一层
-    # 打过幕末 Boss（进入下一幕）的额外奖励。第一幕 Boss 是主要卡点，打过它比整个第一幕的爬层奖励（16 × 0.02）还值钱；
-    # 第三幕 Boss 即通关，见 victory_reward
+    floor_reward: float = 0.02      # per new floor
+    # Extra reward for beating an act-end Boss (entering the next act). The act 1 Boss is the main bottleneck, worth more than all of act 1's floor rewards (16 x 0.02);
+    # the act 3 Boss means victory, see victory_reward
     act1_boss_reward: float = 0.5
-    act2_boss_reward: float = 0.5   # 0.3 → 0.5（第 8,360 版起）：第二幕 Boss 成了新卡点
-    victory_reward: float = 1.0     # 通关
-    # 第三幕打赢第一个 Boss（A10 最后一幕连打两个）的里程碑奖励；0 为不给。2026-10-26 计划阶段 0 设为 0.5（写在训练配置里）
+    act2_boss_reward: float = 0.5   # 0.3 -> 0.5 (from v8,360): the act 2 Boss became the new bottleneck
+    victory_reward: float = 1.0     # victory
+    # Milestone reward for beating act 3's first Boss (A10's last act has two in a row); 0 = none
     act3_boss_reward: float = 0.0
-    act3_boss2_reward: float = 0.0  # 打赢第三幕第二个 Boss（即通关）的里程碑奖励，在 victory_reward 之外另加（2026-10-26 起）
-    # 训练加血与通关余血奖励（2026-11-20，铁甲战士决策记录第 24 条；有意引入的有偏信号）：
-    # train_bonus_hp：只有训练采集的 reset 带 "bonus_hp"（引擎 HeadlessRun.BonusHp），整局与战斗练习建局时最大生命、当前生命各加这么多；
-    #   评测、实机、搜索、各种测试脚本都不带，与原来完全相同。0 为关闭（请求与原来完全相同）。
-    # victory_hp_bonus：整局通关且终局血量大于 victory_hp_margin 时，在通关奖励之外再加这么多（记在最后一步）；0 为关闭。
-    #   余血门槛取同加血量的 20：通关时多出来的血不止这 20 点，才大致算“不加血也能赢”。日志 run_choices 记 VICTORY_HP:ok / VICTORY_HP:low 两类通关局数
+    act3_boss2_reward: float = 0.0  # milestone reward for beating act 3's second Boss (= victory), on top of victory_reward (since 2026-10-26)
+    # Training HP bonus and victory HP bonus (2026-11-20, Ironclad decision record 24; a deliberately biased signal):
+    # train_bonus_hp: only training-collection resets carry "bonus_hp" (engine HeadlessRun.BonusHp), adding this much max and current HP to full runs and combat practice;
+    #   eval, live play, search and test scripts don't, so they are unchanged. 0 = off (requests identical to before).
+    # victory_hp_bonus: on a full-run win with final HP above victory_hp_margin, add this on top of the victory reward (on the last step); 0 = off.
+    #   The HP threshold equals the bonus (20): only wins with more than 20 HP spare roughly count as "winnable without the bonus". run_choices logs VICTORY_HP:ok / VICTORY_HP:low win counts
     train_bonus_hp: int = 0
     victory_hp_bonus: float = 0.0
     victory_hp_margin: int = 20
-    # 第三幕中途余血奖励（2026-11-20，铁甲战士决策记录第 25 条；有偏信号）：整局里打赢第三幕第一个 Boss、接着打第二个时，
-    # 最后一步再加 boss3_hp_coef × clip((血量 − 本局加血) / (最大生命 − 本局加血), 0, 1)，即按“不加血时还剩几成血”给，满血为系数本身。
-    # 血量取打完第一个 Boss 后的第一帧（两个 Boss 之间没有别的决策，就是进第二个 Boss 时的血量）。0 为关闭。
-    # 日志 run_choices 记 BOSS3_HP:n（场数）、BOSS3_HP:hp（血量合计）、BOSS3_HP:frac（比例合计）
+    # Act 3 mid-way HP bonus (2026-11-20, Ironclad decision record 25; biased signal): on beating act 3's first Boss in a full run and moving on to the second,
+    # add boss3_hp_coef x clip((HP − run bonus) / (max HP − run bonus), 0, 1) on the last step, i.e. by the HP fraction "left without the bonus"; full HP earns the coefficient itself.
+    # HP is taken from the first frame after the first Boss (no other decisions between the Bosses, so it is the HP entering the second). 0 = off.
+    # run_choices logs BOSS3_HP:n (fights), BOSS3_HP:hp (HP total), BOSS3_HP:frac (fraction total)
     boss3_hp_coef: float = 0.0
-    # 血量塑形（第 9,400 版回退后起）：整局里血量每变化 1 点记 run_hp_shaping / 开局最大生命，记在导致变化的那一步。
-    # 死亡时血量为 0，所以整局合计约为固定的 −run_hp_shaping，不改变最优策略，只把“掉血不好、回血好”提前告诉策略。
-    # 跑偏那一段的评测里，牌数、遗物数都没变，到第一幕 Boss 时的血量从 0.82 掉到 0.69，第一幕 Boss 胜率随之从 0.76 掉到 0.60
-    # 血量的边际价值（2026-10-25 起，用户决定）：势能改为 run_hp_shaping × (最大生命 / 开局最大生命) × V(血量比例)，
-    # V(x) = x + hp_concavity × x(1 − x)，每点血的价值从满血时的 0.5 倍升到空血时的 1.5 倍（相对线性）。整局合计仍约为 −run_hp_shaping。
-    # 0.2 → 0.3：平均每点血的权重提高一半，满血附近掉血的代价（0.15）比原来（0.2）略低，半血以下明显更高。
-    # 休息回 30% 最大生命：血量 80% 时 +0.036，70% 时 +0.059，50% 时 +0.077，30% 时 +0.095
+    # HP shaping (since the v9,400 rollback): each HP point changed in a full run credits run_hp_shaping / starting max HP to the step causing it.
+    # HP is 0 at death, so the run total is about a fixed −run_hp_shaping: the optimal policy is unchanged, the policy just learns "losing HP is bad, healing is good" earlier.
+    # (In the regression that motivated it, HP at the act 1 Boss fell from 0.82 to 0.69 and act 1 Boss win rate from 0.76 to 0.60 with unchanged card and relic counts.)
+    # Marginal HP value (since 2026-10-25, user decision): potential = run_hp_shaping x (max HP / starting max HP) x V(HP fraction),
+    # V(x) = x + hp_concavity x x(1 − x): each HP point is worth 0.5x (relative to linear) at full HP up to 1.5x at empty. The run total is still about −run_hp_shaping.
+    # 0.2 -> 0.3: average weight per HP point up by half; HP lost near full costs a bit less (0.15 vs 0.2), noticeably more below half.
+    # Resting heals 30% max HP: +0.036 at 80% HP, +0.059 at 70%, +0.077 at 50%, +0.095 at 30%
     run_hp_shaping: float = 0.3
     hp_concavity: float = 0.5
-    # 白丢药水的惩罚（2026-10-25 起，用户决定）：引擎只在需要腾位置领新药水时才提供丢药水（奖励界面、商店，药水栏满），
-    # 整局里丢了药水、直到离开这个场景（下一个选路线决策或对局结束）都没领到新药水，每瓶记这么多惩罚在丢药水的那一步
+    # Wasted-potion penalty (since 2026-10-25, user decision): the engine only offers discarding potions when making room for a new one (reward screens, shops with full slots);
+    # if a discarded potion is not replaced before leaving the scene (next route decision or game end), each one costs this much at the discarding step
     potion_discard_penalty: float = 0.1
-    # 牌组规模与升级的塑形（2026-10-25 起，用户决定）：整局里每到一个战斗外的决策，把势能
-    #   Φ = −deck_over_coef × max(0, 牌数 − (DECK_SIZE_REF[层] + deck_size_margin)) + upgrade_coef × 已升级的卡数
-    # 的变化记在上一步：超出上限后每多拿一张 −deck_over_coef（删一张 +），升级一张 +upgrade_coef（删掉已升级的卡 −）。
-    # 上限取人类的数据：knowledgedemon.com 的 deck-size-curve（Defect、A10、赢局 799 局在各层的平均牌数，2026-10-25 取），加余量。
-    # 升级 0.05 → 0.08（2026-10-25 起，用户决定：升级要比相应的回血值钱）：对照上面休息的收益，血量约 46% 以上升级更划算，
-    # 更低时休息更划算（原来 0.05 对线性的 +0.06，只有约 75% 血以上才划算）
-    # 0.08 → 0.04（第 16,340 版之后，用户决定：现阶段多休息更强，但仍保留一点升级）：每局升级从 2.3 涨到 3.6 次，
-    # 到第二幕 Boss 时剩血从 65% 掉到 56%。0.04 时约 77% 血以上升级更划算，更低时休息更划算
-    # 主线 B 上升级（第 158 条）、稀有卡早已设为 0；牌组超限惩罚 deck_over_coef 0.03 → 0（第 68,850 版起，决策记录 174，用户：“取消卡组大小奖惩”），
-    # 牌组势能从此恒为 0。这里的默认值不变，改动在 B 的 train_config.json
+    # Deck size and upgrade shaping (since 2026-10-25, user decision): at each out-of-combat decision in a full run, the change in potential
+    #   Φ = −deck_over_coef x max(0, cards − (DECK_SIZE_REF[floor] + deck_size_margin)) + upgrade_coef x upgraded cards
+    # is credited to the previous step: above the cap each extra card costs deck_over_coef (removing one earns it), each upgrade earns upgrade_coef (removing an upgraded card costs it).
+    # The cap comes from human data: knowledgedemon.com's deck-size-curve (Defect, A10, mean deck size of 799 winning runs per floor, fetched 2026-10-25), plus a margin.
+    # History: upgrade 0.05 -> 0.08 (upgrades should beat the equivalent healing; upgrading wins above ~46% HP), then 0.08 -> 0.04 after v16,340
+    # (more resting was stronger at that stage; upgrading wins above ~77% HP).
+    # On mainline B upgrades and rare cards are already 0, and deck_over_coef 0.03 -> 0 from v68,850 (decision record 174),
+    # so the deck potential is always 0 there. Defaults here are unchanged; overrides live in B's train_config.json
     deck_over_coef: float = 0.03
     deck_size_margin: float = 2.0
     upgrade_coef: float = 0.04
-    # 战损、药水与遗物（2026-10-25 起，用户决定）：整局里
-    #   非 Boss 战结束时按这场的净掉血（开打时血量 − 结束时血量，战斗中回的血抵掉一部分）再扣 combat_dmg_coef × 掉血 / 开打时最大生命，
-    #   不经过血量势能，所以休息回血的收益不变；高血量时掉 10% 血合计约 −0.028（血量势能 −0.018 + 这里 −0.01）。真实扣分，改变最优策略：战斗中少掉血本身成了目标；
-    #   非 Boss 战里每用一瓶药水扣 run_potion_coef（和战斗课程的 potion_coef 一致），高血量时约要省下 20% 的血才划算，把药水留给 Boss 战；
-    #   遗物势能 relic_coef × 手上遗物数，拿到一件 +relic_coef，失去扣回，补上精英战（以及宝箱、商店、事件）的回报：
-    #   高血量时精英战掉血少于约 20% 净收益为正。
+    # Combat damage, potions and relics (since 2026-10-25, user decision): in full runs
+    #   at the end of non-Boss fights subtract combat_dmg_coef x net HP lost (start HP − end HP, offset by in-fight healing) / max HP at fight start,
+    #   bypassing the HP potential so rest healing value is unchanged; losing 10% HP at high HP totals ~−0.028 (HP potential −0.018 + this −0.01). A real penalty that changes the optimal policy: losing less HP in fights becomes a goal;
+    #   each potion used in non-Boss fights costs run_potion_coef (same as the curriculum's potion_coef), worth it at high HP only if it saves ~20% HP, keeping potions for Bosses;
+    #   relic potential relic_coef x relics held: +relic_coef per relic gained, taken back if lost, crediting elite fights (and chests, shops, events):
+    #   at high HP an elite fight is net positive if it costs less than ~20% HP.
     combat_dmg_coef: float = 0.1
     run_potion_coef: float = 0.05
-    # 精英战用药水不扣分（整局的 run_potion_coef 与战斗课程的 potion_coef 都不扣；2026-10-27 起 A 上的对照实验，用户决定）
+    # No potion penalty in elite fights (neither run_potion_coef nor the curriculum's potion_coef; control experiment on A since 2026-10-27, user decision)
     elite_potion_free: bool = False
     relic_coef: float = 0.05
-    # 金币奖励改回由策略自己领（2026-10-28，决策记录 160；原来引擎自动领，见决策记录 68）。manual_gold_start 为 None 时照旧自动领；
-    # 给定版本号后平稳过渡：从这一版起的 manual_gold_span 版内，每局开局以 (版本 − start) / span 的概率关掉自动领，之后全部由策略领。
-    # 评测在过渡期内照旧自动领（曲线前后可比），过渡结束后改为由策略领
+    # Gold rewards claimed by the policy again (2026-10-28, decision record 160; previously auto-claimed by the engine, decision record 68). With manual_gold_start None, auto-claim stays;
+    # given a version, transition smoothly: over manual_gold_span versions from then, each game disables auto-claim with prob (version − start) / span, after which the policy always claims.
+    # Eval keeps auto-claiming during the transition (curves stay comparable) and switches to the policy afterwards
     manual_gold_start: int | None = None
     manual_gold_span: int = 2000
-    # 跳过无负面奖励的惩罚（2026-10-28，决策记录 160）：整局里奖励界面点离开时还剩的无负面遗物（actor.NO_DOWNSIDE_RELICS）与金币、
-    # 宝箱里跳过无负面遗物，每件在这一步记 −relic_skip_penalty / −gold_skip_penalty。系数从 skip_penalty_start 版起
-    # skip_penalty_span 版内线性降到 0，之后自行退出（只为把“拿”这个习惯扶起来，不长期改变奖励）；skip_penalty_start 为 None 时不扣
+    # Penalty for skipping free rewards (2026-10-28, decision record 160): in full runs, no-downside relics (actor.NO_DOWNSIDE_RELICS) and gold left when leaving a reward screen,
+    # and no-downside relics skipped in chests, each cost −relic_skip_penalty / −gold_skip_penalty at that step. The coefficient decays linearly to 0 over skip_penalty_span versions
+    # from skip_penalty_start, then retires (only to bootstrap the "take it" habit, not a lasting reward change); no penalty when skip_penalty_start is None
     relic_skip_penalty: float = 0.0
     gold_skip_penalty: float = 0.0
     skip_penalty_start: int | None = None
     skip_penalty_span: int = 4000
-    # 用了不扣分的药水（整局普通战与战斗课程都免扣；2026-10-27 起，用户决定）：药水形状的石头只造成 15 点伤害，不值得留到 Boss 战，
-    # 普通战里用掉还能腾出药水栏
+    # Potions used without penalty (in both full-run normal fights and the curriculum; since 2026-10-27, user decision): potion-shaped rocks deal only 15 damage, not worth saving for Bosses,
+    # and using them in normal fights frees a potion slot
     potion_free: list = field(default_factory=lambda: ["POTION_SHAPED_ROCK"])
-    # 稀有卡（金卡，目录 rarity 为 Rare，含无色稀有；2026-10-25 起，用户决定）：牌组势能里每张 +rare_coef，删掉扣回。
-    # 牌组超出上限时抓一张稀有卡仍净得 +0.02（0.05 − 0.03），即稀有卡在牌多时也值得抓；普通、罕见卡不加分
+    # Rare cards (gold cards, catalog rarity Rare incl. colorless rares; since 2026-10-25, user decision): +rare_coef each in the deck potential, taken back on removal.
+    # Picking a rare above the deck cap still nets +0.02 (0.05 − 0.03), so rares are worth taking even with a large deck; commons and uncommons get nothing
     rare_coef: float = 0.05
-    # 固定种子评测（单独进程）：每隔 eval_every_s 秒（0 为连续），用当前策略贪心打 eval_runs 局整局。
-    # 评测只用训练闲置的资源：推理在 CPU 上，进程与引擎以 SCHED_IDLE 调度，CPU 被训练占用时自动让路。
+    # Fixed-seed evaluation (separate process): every eval_every_s seconds (0 = continuous), play eval_runs full runs greedily with the current policy.
+    # Evaluation only uses idle resources: CPU inference, and the process and engines run under SCHED_IDLE, yielding when training uses the CPU.
     eval_every_s: float = 900.0
     eval_runs: int = 48
-    eval_workers: int = 4           # 评测工作进程数，每个进程管 eval_envs 个引擎、在 CPU 上单线程推理
-    eval_device: str = "cpu"        # 评测的网络推理放在哪里：cpu 或 cuda（显卡有空时省下 CPU 给采集；推理按 FP32、关 TF32）
-    eval_cpu_cores: float = 5.0     # 评测（含引擎）最多用几个核：用 cgroup 硬限制。超线程上再多会和训练抢物理核
-    # 单局步数上限：策略可能在某个决策点来回打转（引擎的管道模式不限步数），超过就按卡住结束、记为失败
+    eval_workers: int = 4           # eval worker processes, each managing eval_envs engines with single-threaded CPU inference
+    eval_device: str = "cpu"        # where eval inference runs: cpu or cuda (when the GPU has room, saving CPU for actors; FP32 with TF32 off)
+    eval_cpu_cores: float = 5.0     # max cores for eval (incl. engines), hard-limited via cgroup; more would contend with training on hyperthreaded physical cores
+    # Per-game step cap: the policy may loop at some decision point (engine pipe mode has no step limit); exceeding it ends the game as stuck (loss)
     max_steps_run: int = 6000
     max_steps_combat: int = 600
-    # 整局里单场战斗的步数上限（2026-11-18，亡灵契约师决策记录第 4 条补记二）：从开打算起超过就按卡住结束整局、记为失败。
-    # 整局只在选路前切段提交（run_segment_steps），一场打转几千步的战斗会整段一次交给学习端；None 为不限（与原来相同）
-    # 常规评测（evaluator.run_evaluator）也用它：整局评测里连续在战斗中超过这么多步按卡住结束（第 10 条）
+    # Step cap for a single fight within a full run (2026-11-18, Necrobinder decision record 4, addendum 2): exceeding it from the fight start ends the run as stuck (loss).
+    # Full runs are only segmented before route choice (run_segment_steps), so a fight looping thousands of steps would be sent to the learner all at once; None = unlimited (as before)
+    # Regular evaluation (evaluator.run_evaluator) also uses it: in full-run eval, more than this many consecutive in-combat steps ends the game as stuck (record 10)
     max_steps_fight: int | None = None
-    # 局面重复截断（2026-11-07，用户，见引擎 RunSession.LoopCut）：同一回合里同一局面（手牌、玩家生命与格挡）第 4 次出现、
-    # 敌人生命加格挡几乎没变（不到 1%）时只给“结束回合”。采集与评测的 reset 都带上；False 时与原来完全相同
+    # Repeated-state truncation (2026-11-07, user; see engine RunSession.LoopCut): when the same state (hand, player HP and block) appears for the 4th time in one turn
+    # and enemy HP plus block barely changed (<1%), only "end turn" is offered. Both collection and eval resets carry it; False = identical to before
     loop_cut: bool = False
-    # 跨回合无进展判输（2026-11-07，储君决策记录第 13 条，见引擎 RunSession.StallTurns）：连续这么多个玩家回合没有对敌人造成生命伤害，
-    # 这场战斗判输（整局以死亡结束）。治模型剩一只打不疼的弱敌时有攻击牌也不打、一回合接一回合拖下去。采集与评测的 reset 都带上；0 为关，与原来完全相同
+    # Loss on no progress across turns (2026-11-07, Regent decision record 13; see engine RunSession.StallTurns): after this many consecutive player turns with no HP damage to enemies,
+    # the fight is lost (the run ends in death). Fixes the model stalling turn after turn against a harmless last enemy despite holding attacks. Both collection and eval resets carry it; 0 = off, identical to before
     stall_turns: int = 0
-    # 评测用的判输线（2026-11-07，储君决策记录第 13 条补记，用户：“调低一点，但是别太狠，到8回合吧。”训练 8、评测 20）：
-    # 训练按概率出手，拖不满 20 回合，吃不到拖延的惩罚；训练调低、评测照旧。None 为与 stall_turns 相同
+    # Eval loss threshold (2026-11-07, Regent decision record 13 addendum; training 8, eval 20):
+    # training samples actions and rarely stalls a full 20 turns, so it never felt the penalty; training uses a lower threshold, eval keeps the old one. None = same as stall_turns
     eval_stall_turns: int | None = None
-    # 超长局也要入训（2026-11-07，用户：“这种超长局也要纳入训练，就是即使版本过旧，也不能因为过旧被抛掉”）：一份轨迹（整局的一段或一场战斗）
-    # 有这么多步以上时，里面的步不按 max_policy_lag 判过旧（版本差为负、即回退作废的时间线上的照旧不要）；None 为不放宽
+    # Very long trajectories must still be trained on (2026-11-07, user request, even if stale): for a trajectory (a run segment or one fight)
+    # with at least this many steps, steps are not judged stale by max_policy_lag (negative lag, i.e. from a rolled-back timeline, is still dropped); None = no relaxation
     long_keep_steps: int | None = None
-    # 评测单局的时长上限（秒），超过按卡住结束；原来写死 600
+    # Per-game wall-time cap for eval (s); exceeding it ends the game as stuck; was hard-coded to 600
     eval_time_cap: float = 600.0
     eval_envs: int = 4
-    eval_nice: int | None = None    # None：评测以 SCHED_IDLE 调度（只用空闲 CPU）；给整数时为普通调度、nice 加这么多（决策记录 198）
-    # 评测种子的口径名（写进 eval.jsonl 的 seed_set，看板按它认 P1 评测）；空时按种子数写“N 个分层 RT 种子”。remote_eval.py 按种子池名设，
-    # 单机训练时在配置里直接给（储君暂时在 A 上单机训练，2026-11-06）
+    eval_nice: int | None = None    # None: eval runs under SCHED_IDLE (idle CPU only); an integer means normal scheduling with this nice increment (decision record 198)
+    # Name of the eval seed set (written as seed_set in eval.jsonl; the dashboard uses it to identify P1 evals); if empty it is derived from the seed count. remote_eval.py sets it from the seed pool name;
+    # for single-machine training set it directly in the config
     eval_seed_set: str = ""
-    eval_seeds: list | None = None  # 评测种子；None 为 EVAL000…（eval_runs 个）。决策记录 198 起主线用 tools/remote/eval_seeds.json 里按难度分层抽的 RT 种子
-    eval_merge_equiv: bool = False  # 评测的贪心按等价动作合并（两张一模一样的牌合计概率，sts2rl.greedy，决策记录 205）；False 为逐候选取最大
-    eval_use_ema: bool = False      # 评测用权重文件里的滑动平均权重 ema_state（决策记录 223）；文件里没有这一项时照常用当前参数
-    eval_keep_runs: int = 0         # 每轮评测的逐局结果（复测的格式）留最近多少轮到 run_dir/eval_runs/（另留最近 2 轮的权重），复测同一版本时沿用，0 为不留（决策记录 203）
-    eval_combats: int = 128         # 每轮评测另打的单场战斗（课程按进度 0.5 抽题，看板评测明细的“战斗评测”）；决策记录 198 起主线为 0
-    # 评测的每局整局（不论输赢）另存一份回放到 run_dir/eval_replays/（2026-10-29 起，决策记录 175）：给实时胜率模型（tools/winprob/）攒数据。
-    # 只多写磁盘（回放本来就逐步记着，原来只存通关的局到 replays/），不加算力；每局约 40 KB
+    eval_seeds: list | None = None  # eval seeds; None = EVAL000... (eval_runs of them). Since decision record 198 mainline uses difficulty-stratified RT seeds from tools/remote/eval_seeds.json
+    eval_merge_equiv: bool = False  # greedy eval merges equivalent actions (identical cards' probs summed, sts2rl.greedy, decision record 205); False = per-candidate argmax
+    eval_use_ema: bool = False      # eval uses the EMA weights ema_state from the weight file (decision record 223); falls back to current params if absent
+    eval_keep_runs: int = 0         # keep per-game results (re-test format) of the last N eval rounds in run_dir/eval_runs/ (plus the last 2 rounds' weights), reused when re-testing that version; 0 = none (decision record 203)
+    eval_combats: int = 128         # extra single fights per eval round (curriculum at progress 0.5; "combat eval" in the dashboard's eval details); mainline 0 since decision record 198
+    # Save a replay of every eval full run (win or lose) to run_dir/eval_replays/ (since 2026-10-29, decision record 175): data for the live win-rate model (tools/winprob/).
+    # Only extra disk (replays are recorded per step anyway; previously only wins were saved to replays/), no extra compute; ~40 KB per game
     eval_replay_all: bool = False
-    # 训练采集里从第一层开打的整局按这个比例抽样另存回放到 run_dir/run_replays/（决策记录 236）：新随机种子、不论输赢，给实时胜率模型攒数据；
-    # 只多算抽中的局每步的 replay.describe，目录里只留最近 run_replay_keep 局，更旧的自动删掉
+    # Fraction of training full runs starting at floor 1 sampled to save replays to run_dir/run_replays/ (decision record 236): new random seeds, win or lose, data for the live win-rate model;
+    # only sampled games compute replay.describe per step; the dir keeps the latest run_replay_keep games, older ones deleted automatically
     run_replay_frac: float = 0.0
     run_replay_keep: int = 20000
-    exam_every: int = 500           # 固定考卷（运行目录的 exam.json）每隔多少版打一遍；没有 exam.json 或为 0 就不打（决策记录 197 起主线不打）
-    calib_log: bool = True          # 评测整局的 Boss、精英战开打状态写 calib.jsonl（离线拟合资源边际价值用；决策记录 197 起主线关）
-    card_log_every: int = 1         # 训练日志里选牌、古神遗物的计数每隔多少次更新写一次（中间累计）
-    best_keep: int = 5              # 评测成绩前几名的权重留档到 run_dir/best/（见 evaluator._archive_best）
-    # 评测偏高的权重另外留档到 run_dir/high/（2026-10-31 用户：“以后评测偏高的，也要自动备份”，决策记录 208）：
-    # 通关率比之前 eval_high_window 轮（同局数）的平均高出 eval_high_margin 就留，按时间留最近 eval_high_keep 份（每份约 72 MB）
+    exam_every: int = 500           # play the fixed exam (run dir exam.json) every N versions; skipped without exam.json or when 0 (mainline doesn't since decision record 197)
+    calib_log: bool = True          # write Boss/elite fight-start state of eval full runs to calib.jsonl (for offline resource marginal value fitting; mainline off since decision record 197)
+    card_log_every: int = 1         # write card-pick and Ancient relic counts to the training log every N updates (accumulated in between)
+    best_keep: int = 5              # keep weights of the top N eval results in run_dir/best/ (see evaluator._archive_best)
+    # Also archive unusually strong eval weights to run_dir/high/ (2026-10-31, user request, decision record 208):
+    # kept if the win rate exceeds the mean of the previous eval_high_window rounds (same game count) by eval_high_margin; latest eval_high_keep by time (~72 MB each)
     eval_high_margin: float = 0.03
     eval_high_window: int = 20
     eval_high_keep: int = 40
-    # 课程
+    # Curriculum
     progress_init: float = 0.0
     progress_step: float = 0.02
     progress_up_winrate: float = 0.75
     progress_down_winrate: float = 0.45
-    boss_fraction: float = 0.2      # 战斗课程里固定打 Boss 的比例（幕末牌组，不受进度限制，不计入进度调节）。0.15 → 0.2（构筑训练起）
-    boss_win_bonus: float = 0.5     # 战斗课程的 Boss 名额打赢时，在 win_reward 之外再加
-    # Boss 名额里各幕的权重（会归一化）；默认同 CombatCurriculum.BOSS_ACT_PROBS
+    boss_fraction: float = 0.2      # share of curriculum fights that are Bosses (end-of-act decks, independent of progress, excluded from progress adjustment). 0.15 -> 0.2 (since build training)
+    boss_win_bonus: float = 0.5     # extra on top of win_reward for winning a curriculum Boss slot
+    # Per-act weights of Boss slots (normalized); default same as CombatCurriculum.BOSS_ACT_PROBS
     boss_act_probs: tuple = (0.35, 0.55, 0.10)
-    # 战斗课程里打输的 Boss 战，按打掉的敌人血量比例（开场敌人最大生命合计为分母）加 boss_dmg_coef × 比例；0 为不加
+    # Lost curriculum Boss fights add boss_dmg_coef x fraction of enemy HP removed (denominator: total starting enemy max HP); 0 = none
     boss_dmg_coef: float = 0.0
-    # Boss 名额里改用整局真实快照的比例（这一幕的快照池还空着时用估计牌组）；可按幕给 [第一幕, 第二幕, 第三幕]。
-    # 2026-10-27 第三幕改为 1.0：估计牌组打第三幕 Boss 几乎赢不了（主线换新奖励以来约 1.2 万场只赢 8 场），练不出东西
+    # Share of Boss slots using real full-run snapshots (estimated decks while the act's pool is empty); may be per act [act 1, act 2, act 3].
+    # Act 3 set to 1.0 on 2026-10-27: estimated decks almost never beat the act 3 Boss (8 wins in ~12k fights since the new rewards), so nothing was learned
     boss_real_share: float | list = 0.75
-    # 路线摘要（观测格式版本 7，2026-10-27 起，用户决定两条线都开）：地图决策时给每个现在可前往的节点加一条记录，
-    # 汇总从它出发到本幕 Boss 的全部路线（各类房间最少最多几个、精英与休息处的取舍、精英前有没有火堆），见 观测格式.md
+    # Route summaries (observation format 7, since 2026-10-27, user decision for both lines): at map decisions add one record per currently reachable node,
+    # summarizing all routes from it to the act Boss (min/max of each room type, elite vs rest trade-offs, campfire before elites); see 观测格式.md
     route_summary: bool = False
-    # 采集用的引擎（2026-10-27 起可选）：csharp 为游戏本体（Sts2Headless），rust 为 rust-engine/ 的重写引擎（快、与 C# 逐步对拍
-    # 约 99.4% 一致；不支持 route_summary 与中途开局 run_start_probs）。评测进程不看这一项，始终用 C#（准绳）
+    # Collection engine (selectable since 2026-10-27): csharp = the real game (Sts2Headless), rust = the rewritten engine in rust-engine/ (fast, ~99.4% step-by-step agreement with C#;
+    # no route_summary or mid-run starts run_start_probs). The eval process ignores this and always uses C# (the reference)
     engine: str = "csharp"
-    # 战斗课程里用各幕真实快照重打普通战、精英战的比例（占全部战斗，不计入进度调节）及其中打精英战的比例。
-    # 第二幕 0.15 → 0.35（构筑训练起）→ 0.4；第一、三幕 0 → 0.15、0.1（真实局面扩到三幕起）
+    # Share of curriculum fights replaying each act's real snapshots against normal and elite fights (of all fights, excluded from progress adjustment), and the elite share among them.
+    # Act 2 0.15 -> 0.35 (build training) -> 0.4; acts 1 and 3 0 -> 0.15, 0.1 (when real states expanded to all three acts)
     act1_fraction: float = 0.15
     act1_elite_share: float = 0.5
     act2_fraction: float = 0.4
-    act2_elite_share: float = 0.5   # 0.4 → 0.5：精英战在整局里只占一成多，第二幕精英每局死 0.23 次、与普通战相当
+    act2_elite_share: float = 0.5   # 0.4 -> 0.5: elites are only ~10% of fights in runs, yet act 2 elites killed 0.23 times per game, comparable to normal fights
     act3_fraction: float = 0.1
     act3_elite_share: float = 0.4
-    # 随机构筑：幕末规模的随机牌组打普通战、精英战，让模型练到自己不抓的牌（取代按进度出题，后者只剩下兜底的份额）
+    # Random builds: random end-of-act-size decks against normal and elite fights, so the model practises cards it doesn't pick (replacing progress-based fights, which only fill the remainder)
     mix_fraction: float = 0.15
     mix_elite_share: float = 0.4
-    probe_prob: float = 0.2         # 整局里每次选路线时，以这个概率把当时的快照存进中途快照池（SnapshotPools.probe）
-    probe_share: float = 0.3        # 用真实快照的 Boss 名额里，改用中途快照的比例：结果给牌组打分当“牌还没攒齐”时的标签
-    # 房间结果记录（2026-10-27 起，决策记录 146，见 room_log.py）：整局里真打的战斗与用真实快照重打的练习战，按这个比例抽样记下
-    # 开打时的玩家快照、遭遇与结果，给“房间结果模型”（辅助选路搜索）当训练数据。0 为不记
+    probe_prob: float = 0.2         # at each route choice in a full run, store the snapshot in the mid-run pool (SnapshotPools.probe) with this prob
+    probe_share: float = 0.3        # share of real-snapshot Boss slots using mid-run snapshots: results label deck scoring when "the deck isn't complete yet"
+    # Room outcome logging (since 2026-10-27, decision record 146, see room_log.py): real fights in full runs and real-snapshot practice fights are sampled at this rate,
+    # logging the pre-fight player snapshot, encounter and outcome as training data for the "room outcome model" (to aid route search). 0 = off
     room_log: float = 0.0
-    # 双机协同（2026-10-28 起，决策记录 155，见 bridge.py）：学习进程在内网地址 bridge_bind:bridge_port 上收远程采集机送来的轨迹、
-    # 向它发最新权重；bridge_token_file 是 32 字节口令（十六进制）。bridge_port 为 0 时不开
+    # Two-machine bridge (since 2026-10-28, decision record 155, see bridge.py): the learner receives trajectories from the remote collector on LAN address bridge_bind:bridge_port
+    # and sends it the latest weights; bridge_token_file holds a 32-byte token (hex). Off when bridge_port is 0
     bridge_port: int = 0
     bridge_bind: str = ""
     bridge_token_file: str = ""
-    snapshot_pool: int = 256        # 每个采集进程每个快照池保留最近多少份
-    # 求解器筛选的 Boss 练习（2026-10-25 起，见 solver_pool.py）：本机用 Combat Solver 标注真实快照能不能赢，
-    # 真实快照的 Boss 名额里 solver_share 改打“能赢”的局面，模型还没赢过的优先
+    snapshot_pool: int = 256        # entries kept per snapshot pool per actor
+    # Solver-filtered Boss practice (since 2026-10-25, see solver_pool.py): the Combat Solver labels whether real snapshots are winnable,
+    # and solver_share of real-snapshot Boss slots play "winnable" positions, preferring ones the model hasn't won yet
     solver_share: float = 0.5
-    # 第三幕的 Boss 名额里，按这个比例改打“第二个 Boss”的真实快照（A10 最后一幕连打两个，带着第一场打完后的血量；2026-10-26 起）。
-    # 自然出现的比例约一成（第一个 Boss 的胜率），0 为不额外加
+    # Share of act 3 Boss slots replaying "second Boss" real snapshots (A10's last act has two Bosses back to back, carrying HP from the first; since 2026-10-26).
+    # Natural share is ~10% (the first Boss's win rate); 0 = no extra
     second_boss_share: float = 0.0
-    # 第三幕 Boss 连打练习（2026-10-29，决策记录 187）：第三幕第一个 Boss 的真实快照里按这个比例连打——打赢后带着当时的血量、药水
-    # 接着打这一局的第二个 Boss，只按两场的总结果结算（中途不扣血、不计药水）；0 为不连打
+    # Act 3 Boss chain practice (2026-10-29, decision record 187): this share of act 3 first-Boss real snapshots play as a chain -- after a win, continue with HP and potions
+    # into the run's second Boss, settled only on the combined result (no mid-way HP or potion penalty); 0 = no chain
     boss_chain_share: float = 0.0
-    # 第三幕两类真实快照（第二个 Boss、连打）按遭遇的输率加权抽：概率正比于 最近练习输率 ** boss_loss_power（各采集进程自己记）；0 为等概率
+    # Both kinds of act 3 real snapshots (second Boss, chain) are drawn weighted by encounter loss rate: prob ∝ recent practice loss rate ** boss_loss_power (tracked per actor); 0 = uniform
     boss_loss_power: float = 0.0
-    # 第三幕连打练习按学习潜力选题（决策记录 226，默认关，代码备好未上线）：快照入池时记下整局里第一个 Boss 开打那一步的价值估计 v；
-    # 抽题时按 v 在池里的排序分位查 p̂ 的分布（curriculum.PHAT_QUANTILES，第 122,056 版可学性测量拟合），权重 ∝ [p̂(1−p̂)]^boss_pq_power，
-    # 分位低于 boss_pq_drop 的不抽，另混 boss_pq_mix 的等概率；不用固定的“估值 → p”换算，价值头整体偏移不影响。
-    # 打开时连打不再按输率加权（第二个 Boss 单打不变）。练习结束把 (v, 输赢) 记进 run_dir/boss_pq.jsonl，供重新校准
+    # Learning-potential selection for act 3 chain practice (decision record 226, off by default, implemented but not launched): store the value estimate v at the full run's first-Boss step when the snapshot enters the pool;
+    # when drawing, look up the p̂ distribution by v's rank quantile in the pool (curriculum.PHAT_QUANTILES, fitted from learnability measurements at v122,056), weight ∝ [p̂(1−p̂)]^boss_pq_power,
+    # quantiles below boss_pq_drop never drawn, mixed with boss_pq_mix uniform; no fixed "value -> p" mapping, so overall value-head shifts don't matter.
+    # When on, chains are no longer weighted by loss rate (solo second-Boss practice unchanged). After practice (v, outcome) is logged to run_dir/boss_pq.jsonl for recalibration
     boss_pq_weight: bool = False
     boss_pq_power: float = 3.0
     boss_pq_drop: float = 0.15
     boss_pq_mix: float = 0.1
-    # 第三幕双 Boss 专项（决策记录 287）：题目文件（jsonl，相对路径按运行目录），每行 {"id", "encounter", "next", "snap", "w"}——
-    # 第三幕第一个 Boss 战前的玩家快照与这一局的两个 Boss，w 为抽题权重（缺省 1）。给了就让所有战斗课程的引擎只打这些题的连打
-    # （同 boss_chain_share 的连打：打赢第一个带着血量、药水接着打第二个，按两场结算），每场换新种子；文件改了（按修改时间）自动重读。
-    # 空为不用（主线）
+    # Act 3 double-Boss drill (decision record 287): problem file (jsonl, relative to run dir), each line {"id", "encounter", "next", "snap", "w"} --
+    # player snapshot before act 3's first Boss and the run's two Bosses, w = draw weight (default 1). If given, all curriculum engines play only these as chains
+    # (as boss_chain_share: win the first, continue with HP and potions into the second, settled on both), new seed per fight; re-read automatically when the file's mtime changes.
+    # Empty = unused (mainline)
     chain_problems: str = ""
-    # 专项训练的日程（决策记录 287，版本号为绝对值，专项从第 0 版起；默认全关，主线不变）：
-    # weight_decay：解耦权重衰减（AdamW 式，每次更新后 p ← p·(1 − 学习率 × wd)），只作用于二维及以上的参数（不含偏置、LayerNorm）；
-    # lr_decay_until / lr_final_frac：学习率从第 0 版的 lr 线性降到这一版的 lr × lr_final_frac，之后保持；
-    # combat_anchor_until：锚定 KL 的系数从 combat_anchor_coef 线性降到这一版的 0，之后不再算老师；
-    # value_warmup_until：这一版之前只更新价值一侧的参数（价值头、特权编码、整局预生成内容、辅助头、打分头），主干与策略头不动
+    # Drill training schedule (decision record 287; versions are absolute, the drill starts at v0; all off by default, mainline unchanged):
+    # weight_decay: decoupled weight decay (AdamW-style, after each update p <- p·(1 − lr x wd)), only on params with 2+ dims (no biases, LayerNorm);
+    # lr_decay_until / lr_final_frac: lr decays linearly from lr at v0 to lr x lr_final_frac at this version, then stays;
+    # combat_anchor_until: anchor KL coefficient decays linearly from combat_anchor_coef to 0 at this version, after which the teacher is no longer computed;
+    # value_warmup_until: before this version only value-side params are updated (value heads, privileged encoders, pre-generated run content, auxiliary heads, scoring head); trunk and policy heads frozen
     weight_decay: float = 0.0
     lr_decay_until: int | None = None
     lr_final_frac: float = 1.0
     combat_anchor_until: int | None = None
     value_warmup_until: int = 0
-    # 胜率势能塑形（2026-10-29，决策记录 189）：胜率小模型（winprob_online，结构同直播侧栏的实时胜率模型）在学习进程里与主模型一起在线训练，
-    # 整局每一步的奖励加 Φ(下一步) − Φ(这一步)，Φ = 系数 × 预测通关概率，对局结束时 Φ = 0（基于势能的塑形，不改变最优策略）。
-    # wp_shaping 为目标系数（0 为关闭，不训练也不塑形）；在线训练满 wp_warmup 次更新后用 wp_ramp 次更新从 0 线性升到目标
+    # Win-prob potential shaping (2026-10-29, decision record 189): a small win-prob model (winprob_online, same structure as the stream sidebar's live model) trains online in the learner alongside the main model;
+    # each full-run step's reward gets Φ(next) − Φ(this), Φ = coefficient x predicted win prob, Φ = 0 at game end (potential-based shaping, optimal policy unchanged).
+    # wp_shaping is the target coefficient (0 = off: no training, no shaping); after wp_warmup online updates it ramps linearly from 0 to target over wp_ramp updates
     wp_shaping: float = 0.0
-    wp_init: str = ""               # 初始权重（离线训好的胜率模型）；检查点里已有在线训练的模型时用检查点的
+    wp_init: str = ""               # initial weights (offline-trained win-prob model); the checkpoint's online model takes precedence if present
     wp_warmup: int = 100
     wp_ramp: int = 400
     wp_lr: float = 3e-4
-    wp_iters: int = 1               # 每次主模型更新训练胜率模型几步（升系数仍按更新次数算，见 wp_warmup / wp_ramp）
+    wp_iters: int = 1               # win-prob training steps per main-model update (the coefficient ramp still counts updates, see wp_warmup / wp_ramp)
     wp_batch: int = 4096
-    wp_buffer: int = 300000         # 学习进程保留最近多少个样本（每局每层最多 wp_per_floor 步，权重 1 / 留下的步数）
+    wp_buffer: int = 300000         # most recent samples kept in the learner (at most wp_per_floor steps per floor per game, weight 1 / steps kept)
     wp_per_floor: int = 3
-    # 进度势能（2026-10-29，决策记录 191）：旧的爬层与中途 Boss 奖励改写成势能——Φ = prog_floor × 层数 + prog_boss[0、1、2] ×（打过第一幕
-    # Boss、第二幕 Boss、第三幕第一个 Boss），每一步加 Φ(下一步) − Φ(这一步)，对局结束（输赢都算）时 Φ = 0。活着时与旧奖励逐步相同，
-    # 死时把攒下的进度分一次扣回，每局合计只剩通关奖励减开局的势能，不改变最优策略。与胜率势能（wp_shaping）分开计、可同时用
+    # Progress potential (2026-10-29, decision record 191): the old floor and mid-run Boss rewards rewritten as a potential -- Φ = prog_floor x floors + prog_boss[0, 1, 2] x (beat act 1
+    # Boss, act 2 Boss, act 3 first Boss); each step gets Φ(next) − Φ(this), Φ = 0 at game end (win or lose). While alive identical to the old rewards step by step;
+    # at death the accumulated progress is taken back at once, so each game totals only the victory reward minus the starting potential, leaving the optimal policy unchanged. Tracked separately from wp_shaping; both can be used
     prog_floor: float = 0.0
     prog_boss: list = field(default_factory=lambda: [0.0, 0.0, 0.0])
-    # 构筑价值势能（2026-11-03，决策记录 252，情况二）：冻结的构筑价值模型（离线训好，tools/buildvalue.py、sts2rl/buildvalue_model.py）
-    # 在整局的每个战斗外决策估计这一局最后通关的概率 P，Φ = 系数 × P；Φ(这一个) − Φ(上一个) 记在上一步，对局结束时 Φ = 0。
-    # 每局合计 = −Φ(开局)，不改变最优策略，只把“这次选择让构筑变好还是变坏”的信号提前到当场。战斗中不更新
-    # （战斗里的变化多半是这场仗的运气；第 189 条的胜率势能每回合都更新，噪声大）。
-    # 系数按权重版本从 bv_start 起用 bv_ramp 版线性升到 bv_shaping；bv_start 为 None 时直接用满额。bv_shaping 为 0 时关闭
+    # Build-value potential (2026-11-03, decision record 252, case two): a frozen build value model (trained offline, tools/buildvalue.py, sts2rl/buildvalue_model.py)
+    # estimates the run's win prob P at every out-of-combat decision, Φ = coefficient x P; Φ(this) − Φ(previous) is credited to the previous step, Φ = 0 at game end.
+    # Each game totals −Φ(start), leaving the optimal policy unchanged; it just moves "did this choice improve the build" to the moment of choice. Not updated in combat
+    # (in-combat changes are mostly fight luck; record 189's win-prob potential updates every turn and is noisy).
+    # The coefficient ramps linearly by weight version from bv_start over bv_ramp versions to bv_shaping; full value immediately when bv_start is None. Off when bv_shaping is 0
     bv_shaping: float = 0.0
     bv_model: str = ""
     bv_start: int | None = None
     bv_ramp: int = 300
-    solver_same_seed: float = 0.5   # 其中用求解器解过的那个种子的比例（其余换新种子）
-    solver_export_every_s: list = field(default_factory=lambda: [1800.0, 120.0, 120.0])   # 每个采集进程导出各幕 Boss 快照的最短间隔（秒）；第三幕起于 2026-10-26，第一幕 600 → 1800 同日
-    solver_pending_max: int = 400   # 待标注的快照超过这么多就暂停导出（本机标注跟不上时）
-    solver_pool: int = 600          # 每个采集进程每幕保留最近多少个“能赢”的局面
-    # 非战斗决策（整局里战斗之外的选路线、抓牌、事件、商店、休息处）：优势只沿这些决策的序列计算，
-    # 中间的战斗步的奖励并入下一段。原来与战斗步一起按 λ=0.95 逐步衰减，一场战斗几十步，抓牌几乎只看得到下一场战斗。
-    macro_lam: float = 0.95         # 非战斗决策序列上的 λ（约 20 个决策 ≈ 5 层）
-    # 局外决策的优势跨段计算（2026-11-03，决策记录 255；用户：“局外决策的优势跨段计算，不在段边界截断”）：整局分段提交（run_segment_steps）时，
-    # 原来每段末尾用下一段第一个决策的价值自举，局外决策链每约 4 层就被截断一次。开了以后学习端先把每段的局外决策存起来（按采集端的局编号 gid），
-    # 等这一局最后一段到了再沿整条局外决策链算 λ 优势，放进当批训练；战斗步照旧按段及时训练。局外步因此要等整局打完才入训（一局约 7 版），
-    # 过旧判断单独用 macro_defer_lag；pending 超过 macro_defer_ttl 秒还没等到最后一段的整局丢掉（采集端重启、连接断开等）。关时与原来完全相同
+    solver_same_seed: float = 0.5   # share using the solver's seed (others get a new seed)
+    solver_export_every_s: list = field(default_factory=lambda: [1800.0, 120.0, 120.0])   # min interval (s) between each actor's per-act Boss snapshot exports
+    solver_pending_max: int = 400   # pause exports when this many snapshots await labeling (local labeling falling behind)
+    solver_pool: int = 600          # most recent "winnable" positions kept per act per actor
+    # Out-of-combat decisions (route, card pick, event, shop, rest site in full runs): advantages are computed only along this decision sequence,
+    # with in-between combat step rewards folded into the next segment. Previously they decayed step by step with combat at λ=0.95, so card picks barely saw past the next fight.
+    macro_lam: float = 0.95         # λ over the out-of-combat decision sequence (~20 decisions ≈ 5 floors)
+    # Cross-segment out-of-combat advantages (2026-11-03, decision record 255; no truncation at segment boundaries): with segmented full runs (run_segment_steps),
+    # each segment used to bootstrap from the next segment's first decision value, truncating the out-of-combat chain every ~4 floors. When on, the learner stores each segment's out-of-combat decisions (by actor game id gid)
+    # until the run's last segment arrives, then computes λ advantages along the whole chain and trains them in that batch; combat steps still train per segment. Out-of-combat steps thus wait for the run to finish (~7 versions),
+    # so staleness uses macro_defer_lag; pending runs whose last segment doesn't arrive within macro_defer_ttl seconds are dropped (actor restart, disconnect, etc.). Off = identical to before
     macro_cross_segment: bool = False
     macro_defer_lag: int = 12
     macro_defer_ttl: float = 1800.0
-    # 只训局外（决策记录 267，默认关）：combat_greedy 时整局里的战斗一律取概率最大的动作（局外照常采样）；macro_only_pi 时策略损失与熵奖励只算局外步，
-    # 战斗步只按 combat_value_frac 抽样训价值头与辅助头；combat_anchor_coef > 0 时战斗步另加 KL(老师 ‖ 当前)，老师为 combat_anchor_ckpt 里冻结的权重
-    # （上线那一刻的网络），让共享主干被局外梯度改动时战斗输出不漂。
+    # Out-of-combat-only training (decision record 267, off by default): with combat_greedy, full-run fights always take the argmax (out-of-combat sampled as usual); with macro_only_pi, policy loss and entropy bonus count only out-of-combat steps,
+    # and combat steps are subsampled by combat_value_frac to train value and auxiliary heads; with combat_anchor_coef > 0, combat steps also add KL(teacher ‖ current), the teacher being frozen weights from combat_anchor_ckpt
+    # (the network at launch), so combat outputs don't drift as out-of-combat gradients change the shared trunk.
     combat_greedy: bool = False
     macro_only_pi: bool = False
     combat_value_frac: float = 1.0
     combat_anchor_coef: float = 0.0
     combat_anchor_ckpt: str = ""
-    # 搜索标签的 KL 辅助损失（2026-11-17 训练中用搜索的试点，sts2rl/search_kl.py；标签由 tools/future/search_stream.py 产出）：search_kl_coef > 0 时
-    # 每个 PPO 小批另取 search_kl_batch 个搜索过的局面，损失加 search_kl_coef × KL(搜索改进后的分布 ‖ 当前策略)。标签从 search_kl_dir 下的 labels_*.jsonl 持续读入，
-    # 最多留 search_kl_buffer 个；search_kl_max_age > 0 时只用最近这么多版的网络产的标签；缓冲少于 search_kl_min 个时不加。默认关，与原来完全相同
+    # KL auxiliary loss on search labels (2026-11-17 pilot of search during training, sts2rl/search_kl.py; labels from tools/future/search_stream.py): with search_kl_coef > 0,
+    # each PPO minibatch also takes search_kl_batch searched states and adds search_kl_coef x KL(search-improved distribution ‖ current policy). Labels are streamed from labels_*.jsonl under search_kl_dir,
+    # at most search_kl_buffer kept; with search_kl_max_age > 0 only labels from the latest that many versions are used; nothing is added while the buffer has fewer than search_kl_min. Off by default, identical to before
     search_kl_coef: float = 0.0
     search_kl_dir: str = ""
     search_kl_batch: int = 128
     search_kl_buffer: int = 60000
     search_kl_max_age: int = 0
     search_kl_min: int = 1024
-    search_kl_compiled: bool = True     # 标签批的前向走学习端编译的 fwd（learner_compile 时）；False 为不编译的 net.forward_all
-    # 采集端用搜索出手（2026-11-17，局外适应搜索战斗，sts2rl/actor_search.py）：search_collect_rooms 非空时（如 "Boss,Elite"），整局里这些房间的战斗照部署方式出手——
-    # 首选概率 ≥ search_collect_tau 取最大，犹豫时做 search_collect_sims 次模拟的整局树搜索（λ search_collect_lam，每个采集进程另开 search_collect_procs 个推演引擎）；
-    # 这些步记为 det，学习端不进策略梯度、回报照常（局外决策学的是战斗有搜索时的价值）。默认空，与原来完全相同。宜配 envs_per_actor 1（换局要从头重放）
+    search_kl_compiled: bool = True     # label-batch forward uses the learner's compiled fwd (with learner_compile); False = uncompiled net.forward_all
+    # Search-driven collection (2026-11-17, sts2rl/actor_search.py): with search_collect_rooms non-empty (e.g. "Boss,Elite"), full-run fights in these rooms are played the deployed way --
+    # argmax when top prob >= search_collect_tau, otherwise full-run tree search with search_collect_sims simulations (λ search_collect_lam, search_collect_procs rollout engines per actor);
+    # these steps are marked det: excluded from the policy gradient, returns as usual (out-of-combat decisions learn values with searched combat). Empty by default, identical to before. Pair with envs_per_actor 1 (switching games replays from the start)
     search_collect_rooms: str = ""
     search_collect_sims: int = 32
     search_collect_procs: int = 8
     search_collect_tau: float = 0.9
     search_collect_lam: float = 0.06
-    search_collect_min_visits: int = 4      # 最终选法只看访问数不少于它的候选（8 次模拟时要 2，否则几乎没有合格的候选、搜索不改选）
-    search_collect_dll: str = ""            # 搜索器的引擎程序集（空为部署目录里的；要带战后奖励确定化补丁 e0797a2 的）
-    # 整局里这些房间的战斗按贪心确定性出手（不做搜索），同样记为 det（不进策略梯度、回报照常）：局外决策在接近部署强度的战斗下学
-    # （2026-11-17 选路探针：训练时战斗采样出手比部署的贪心弱，局外偏回避精英）。与 search_collect_rooms 同时给出时，后者的房间做搜索。默认空，与原来相同
+    search_collect_min_visits: int = 4      # the final choice only considers candidates with at least this many visits (use 2 for 8 simulations, else almost none qualify and search never changes the choice)
+    search_collect_dll: str = ""            # searcher engine assembly (empty = the one in the deploy dir; must include the post-fight reward determinization patch e0797a2)
+    # Full-run fights in these rooms are played deterministically by greedy (no search), also marked det (no policy gradient, returns as usual): out-of-combat decisions learn under near-deployed combat strength
+    # (2026-11-17 route probe: sampled combat during training is weaker than deployed greedy, biasing out-of-combat play away from elites). If search_collect_rooms is also given, its rooms are searched. Empty by default, as before
     det_greedy_rooms: str = ""
-    # 同种子成组采集（决策记录 267，默认 1 为关）：每个采集进程把同一个种子连续发给 run_group 局整局；学习端（要 macro_cross_segment）等同组的局都打完，
-    # 局外决策的优势减去同组其他局在同一局面（帧签名相同）上的优势的平均（同前缀留一基线：别的局的结果与本局这一步的动作无关，不引入偏差）；
-    # 没有同局面同伴的步照用原来的优势。组超过 group_ttl 秒没等齐就按已到的局放行
+    # Same-seed group collection (decision record 267, default 1 = off): each actor issues the same seed to run_group consecutive full runs; the learner (needs macro_cross_segment) waits for the whole group,
+    # and out-of-combat advantages subtract the mean advantage of other group games at the same state (same frame signature) (leave-one-out baseline on a shared prefix: others' outcomes don't depend on this step's action, so no bias);
+    # steps without a same-state peer keep their original advantage. Groups not complete within group_ttl seconds are released with the games that arrived
     run_group: int = 1
     group_ttl: float = 900.0
-    # 局外优势按段自举（决策记录 269，要 macro_cross_segment）：局外步照样等整局、按组放行，但优势按原来不跨段的办法算——每段末尾用下一段第一个决策的价值自举，
-    # 与第 267 条之前的局外优势相同（本机检验只差 float32 舍入，约 1e-7）。第 267 条为了按组放行打开了跨段计算，局外回报一路累积到整局结束，局外价值均方误差从约 0.21 升到约 0.43
+    # Per-segment bootstrapping of out-of-combat advantages (decision record 269, needs macro_cross_segment): out-of-combat steps still wait for the run and are released by group, but advantages use the old non-cross-segment method -- bootstrapping from the next segment's first decision value,
+    # matching pre-267 advantages (local check: only float32 rounding, ~1e-7). Record 267 enabled cross-segment computation for group release, accumulating returns to run end and raising out-of-combat value MSE from ~0.21 to ~0.43
     macro_seg_adv: bool = False
-    # 战斗阶段（决策记录 270，默认全关；与第 267 条的局外阶段对称）：macro_greedy 时整局里的局外决策一律取概率最大的动作（强制探索、温度改选也不做）；
-    # combat_only_pi 时策略损失与熵奖励只算战斗步，局外步只训价值；combat_anchor_rows 选锚定 KL 拴哪一类步（"combat" 为第 267 条的拴战斗，"macro" 为拴局外，"all" 为全部步——决策记录 274 续训时拴在模型池蒸馏出的网络上，免得翻动吃掉集成收益）；
-    # combat_fight_boot 时战斗步的优势在每场战斗打完处截断，最后一步用战后那一步的价值自举（战斗的目标统一成“整局胜率”，战后的局外决策不再混进来）
+    # Combat phase (decision record 270, all off by default; symmetric to record 267's out-of-combat phase): with macro_greedy, full-run out-of-combat decisions always take the argmax (no forced exploration or temperature swaps);
+    # with combat_only_pi, policy loss and entropy bonus count only combat steps, out-of-combat steps train value only; combat_anchor_rows picks which steps the anchor KL constrains ("combat" as in record 267, "macro" for out-of-combat, "all" for every step -- used in record 274 to anchor to the network distilled from the model pool so updates don't erase ensemble gains);
+    # with combat_fight_boot, combat step advantages are truncated at each fight's end, bootstrapping the last step from the post-fight value (combat targets become "run win rate", without post-fight out-of-combat decisions mixed in)
     macro_greedy: bool = False
     combat_only_pi: bool = False
     combat_anchor_rows: str = "combat"
     combat_fight_boot: bool = False
-    # combat_fight_boot_map（愚者决策记录第 8 条，要 combat_fight_boot）：截断点从战后第一步挪到战后第一次选路（或下一场战斗开打），
-    # 领奖、选牌界面的估值不再拿来给战斗自举（那里的局外估值局部偏低，会让“打完”吃亏、拖着不打完占便宜）。默认关，原来的截断不变
+    # combat_fight_boot_map (Fool decision record 8, needs combat_fight_boot): move the truncation point from the first post-fight step to the first post-fight route choice (or next fight start),
+    # so reward and card-pick screen values are no longer used to bootstrap combat (their out-of-combat values are locally low, penalizing "finishing" and rewarding stalling). Off by default, original truncation unchanged
     combat_fight_boot_map: bool = False
-    # combat_fight_center（同一条，要上面两项）：每批按幕把“战斗最后一步的优势”（算到战后第一次选路）的平均从这场战斗各步里减掉（按 (γλ)^步数 衰减），
-    # 去掉两个价值头在战斗收尾处的系统落差带来的“早打完 / 晚打完”偏置；只减平均，不增加方差。日志 fight_end 记各幕 [场数, 去均值前的平均]
+    # combat_fight_center (same record, needs the two above): per batch and act, subtract the mean "advantage of a fight's last step" (computed to the first post-fight route choice) from that fight's steps (decayed by (γλ)^steps),
+    # removing the "finish early / late" bias from the two value heads' systematic gap at fight end; subtracts only the mean, adds no variance. fight_end logs per act [fights, pre-centering mean]
     combat_fight_center: bool = False
-    # 免调度 Adam（Schedule-Free，Defazio 等 2024；python/sts2rl/schedulefree.py，2026-11-15）：Adam 那部分参数换成免调度更新，Muon 不变。
-    # sf_lr 为它的学习率（None 时同 lr），sf_warmup 为预热步数（按梯度步算），平均权重 c_k = lr_max^sf_power × k^sf_r。检查点另存 opt_sf 与平均点 sf_x
+    # Schedule-Free Adam (Defazio et al. 2024; python/sts2rl/schedulefree.py, 2026-11-15): the Adam part switches to schedule-free updates, Muon unchanged.
+    # sf_lr is its lr (None = same as lr), sf_warmup the warmup in gradient steps, averaging weight c_k = lr_max^sf_power x k^sf_r. Checkpoints also store opt_sf and the average sf_x
     sf_adam: bool = False
     sf_lr: float | None = None
     sf_warmup: int = 640
@@ -453,62 +451,62 @@ class TrainConfig:
     sf_beta2: float = 0.999
     sf_power: float = 2.0
     sf_r: float = 0.0
-    # Muon 也做免调度平均（愚者决策记录第 16 条）：β 用 sf_beta1，预热、平均权重同上；Muon 自己的动量照留
+    # Schedule-free averaging for Muon too (Fool decision record 16): β = sf_beta1, warmup and averaging weights as above; Muon's own momentum is kept
     sf_muon: bool = False
-    # 从当前平均点重新开始免调度平均（愚者决策记录第 19 条）：填一个标记字符串。续训时检查点里记的标记（sf_restart）与它不同，
-    # 就把参数（y）与 z 都换成平均点 x、累计权重清零，之后 x 只平均这以后的 z（步数照留、不再预热，二阶矩与 Muon 动量照留）；
-    # 做过之后标记存进检查点，守护重启不会再做。空串为不做。用途：改学习率、梯度累积等之后，评测的 x 只反映改后的轨迹
+    # Restart schedule-free averaging from the current average (Fool decision record 19): set a marker string. If it differs from the marker stored in the checkpoint (sf_restart) when resuming,
+    # params (y) and z become the average x and accumulated weight is reset, after which x averages only later z (steps kept, no new warmup, second moments and Muon momentum kept);
+    # afterwards the marker is saved in the checkpoint so watchdog restarts don't redo it. Empty = no restart. Use: after changing lr, grad accumulation, etc., so eval's x reflects only the new trajectory
     sf_restart: str = ""
-    # 里程碑奖励逐步撤掉（决策记录 271）：milestone_from 那一版起用 milestone_ramp 版把层数奖励、第一二幕 Boss、第三幕第一个 Boss 的奖励线性降到 0
-    # （按每局开局时的版本算，同一局的系数不变）；撤掉的部分在通关时一次补回（按这一局原本能拿到的里程碑合计），所以通关局的回报不变，
-    # 只有输局的回报降低，训练目标逐步变成“只看通关”。None 为不撤（原来的奖励）
+    # Milestone reward phase-out (decision record 271): from milestone_from, over milestone_ramp versions, floor, act 1/2 Boss and act 3 first-Boss rewards decay linearly to 0
+    # (by the version at each game's start, constant within a game); the removed part is paid back at once on victory (the milestones the game would have earned), so won games' returns are unchanged,
+    # only lost games' returns drop, and the training target gradually becomes "victory only". None = no phase-out (original rewards)
     milestone_from: int | None = None
     milestone_ramp: int = 500
-    # 分类价值头（HL-Gauss，决策记录 261；要 model.value_hl）：交叉熵按 vf_coef × hl_coef 计入；用的价值从数值头逐步换成分类头的期望（hl_beta 0 → 1），
-    # 数值头的均方误差按 (1 − hl_beta) 计入。换用有门槛：hl_start 版起，分类头与数值头均方误差之比（每版一次，指数平均 0.1）不超过 hl_gate 的那一版，
-    # hl_beta 加 1 / hl_ramp；超过门槛就停在原值（不回退）。hl_beta 存在检查点里，重启接着走。hl_start 为 None 时一直用数值头（只训练分类头）。
-    # 软标签的高斯宽度为 hl_sigma × 桶宽
+    # Categorical value head (HL-Gauss, decision record 261; needs model.value_hl): cross-entropy weighted vf_coef x hl_coef; the used value shifts from the scalar head to the categorical expectation (hl_beta 0 -> 1),
+    # with the scalar MSE weighted (1 − hl_beta). The switch is gated: from hl_start, each version where the categorical/scalar MSE ratio (once per version, EMA 0.1) is <= hl_gate
+    # adds 1 / hl_ramp to hl_beta; above the gate it holds (never decreases). hl_beta is checkpointed and resumes on restart. With hl_start None the scalar head is always used (categorical head trained only).
+    # Soft-label Gaussian width = hl_sigma x bin width
     hl_coef: float = 0.5
     hl_start: int | None = None
     hl_ramp: int = 300
     hl_gate: float = 1.05
     hl_sigma: float = 0.75
-    # 分类头交叉熵重新传回主干时的慢开（决策记录 261 补记四）：hl_coef_from 那一版起用 hl_coef_ramp 版把系数从 0 升到 hl_coef；None 为一直用 hl_coef。
-    # hl_scalar_full：数值头的均方误差一直按全权重训练主干（不随 β 降），交叉熵只作辅助
+    # Slow ramp when the categorical cross-entropy flows back into the trunk again (decision record 261 addendum 4): from hl_coef_from, over hl_coef_ramp versions, the coefficient rises from 0 to hl_coef; None = always hl_coef.
+    # hl_scalar_full: the scalar head's MSE always trains the trunk at full weight (not reduced with β), cross-entropy is auxiliary only
     hl_coef_from: int | None = None
     hl_coef_ramp: int = 300
     hl_scalar_full: bool = False
-    # 战斗短程辅助头（决策记录 261；要 model.combat_aux）：aux_coef × (本场输赢的交叉熵 + aux_hp_w × 剩余掉血的均方误差)，只在有标签的战斗步上
+    # Short-horizon combat auxiliary heads (decision record 261; needs model.combat_aux): aux_coef x (fight outcome cross-entropy + aux_hp_w x remaining HP loss MSE), only on labeled combat steps
     aux_coef: float = 0.25
     aux_hp_w: float = 4.0
-    # 分类价值头、战斗辅助头的参数各自单独裁剪梯度，不算进全局范数（决策记录 261 补记二）
+    # Categorical value head and combat auxiliary head params are each clipped separately, excluded from the global norm (decision record 261 addendum 2)
     head_own_clip: bool = False
-    # 候选条件化的未来读数头（愚者决策记录第 25 条；要 model.future_head）：fh_coef × 读数均方误差（各维按滑动标准差归一，只在有标签的战斗步、
-    # 真实所选的候选上）。读数为走这一步之后 fh_h 步（战斗内；战斗先结束则到结束为止）的 [fh_h 步优势（奖励之和 + 末端价值 − 这一步价值）、
-    # 血量变化 / 最大生命、敌人剩余生命比例变化、其间打赢、其间输掉]，见 actor.future_labels。头（fh_pred、fh_res）用单独的 Adam（fh_lr）、
-    # 单独裁剪，不进免调度 Adam 与 Muon；fh_res（读数 → 候选打分残差）只由策略损失训练
+    # Candidate-conditioned future readout head (Fool decision record 25; needs model.future_head): fh_coef x readout MSE (each dim normalized by a running std, only on labeled combat steps
+    # for the actually chosen candidate). Readouts cover fh_h steps after this step (within the fight; up to its end if it ends first): [fh_h-step advantage (sum of rewards + terminal value − this step's value),
+    # HP change / max HP, enemy HP fraction change, won within, lost within], see actor.future_labels. The heads (fh_pred, fh_res) use their own Adam (fh_lr)
+    # and clipping, outside schedule-free Adam and Muon; fh_res (readout -> candidate score residual) is trained only by the policy loss
     fh_coef: float = 0.0
     fh_h: int = 12
     fh_lr: float = 1e-4
-    # 跳过稳赢战斗（reports/跳过稳赢战斗方案.md，猎人决策记录第 14 条；默认全关，行为与原来完全相同）：
-    # co_heads 时学习端另训结果头（model.CombatOutcomeHeads：赢下后的战后血量分布、每瓶药水用掉的概率），读主干的 detach 副本、单独的 Adam（co_lr），
-    # 随检查点保存、随权重文件发给采集进程；co_init 为初值（tools/combat_model.py 训好的冻结主干模型，只取它的 hp、pot 两个头），检查点里已有结果头时不用。
-    # skip_easy 时采集端在整局里选路后直接开打的 skip_rooms 战斗的第一帧，辅助头预测胜率不低于 skip_p、遭遇不在 skip_blacklist（按前缀）、
-    # 这一局不是“完全真打”的局（开局时以 skip_real_runs 的概率指定）时，以 skip_prob 的概率不打：按结果头抽战后血量（加上按（幕，房间）
-    # 滚动估计的校准偏差，速率 skip_hp_ema）、按药水头逐瓶抽签，发引擎的 resolve 请求直接结束；这一帧不进轨迹，整局分段的步数计数补上这类战斗的平均步数。
-    # 身上有药水的战斗从 skip_pot_from 版起才跳（None 为不限）；skip_from 为从第几版起跳（None 为不限）
-    # 机会事件的运气校正（AIVAT 式控制变量；铁甲战士决策记录第 20 条，默认关，行为与原来完全相同）：
-    # 采集端在 luck_cv_rooms 的战斗里选了“结束回合”时，先在引擎里存下局面（槽位 luck_cv_slot），按公开信息换 luck_cv_k 次随机数
-    # （reseed，保留已知的抽牌堆顶）各走一遍这个动作，用同一个网络估出“平均运气下”的下一步价值 V̄，再恢复局面走真实的那一步。
-    # 学习端算 GAE 时这一步的 δ 用 V̄ 代替真实下一步的价值 V(s')：期望不变，去掉的是敌方回合与抽牌的运气 γ(V(s') − V̄)。
-    # 真实那一步或任一推演打完了这场战斗（局结束、离开战斗）时不校正（这类结局在给定局面与动作时几乎是确定的，见第 20 条）。
-    # luck_cv_rooms：逗号分隔的房间类型，"boss" 只在 Boss 战（整局的 Boss 房间、练习的 Boss 名额与连打），"boss,elite" 加上精英战，"all" 为全部战斗；
-    # 日志每版记 luck（步数、运气大小、δ 校正前后）
+    # Skipping sure-win fights (reports/跳过稳赢战斗方案.md, Silent decision record 14; all off by default, behaviour identical to before):
+    # with co_heads the learner also trains outcome heads (model.CombatOutcomeHeads: post-fight HP distribution if won, per-potion use prob) on detached trunk features with their own Adam (co_lr),
+    # checkpointed and sent to actors with the weights; co_init gives initial weights (the frozen-trunk model trained by tools/combat_model.py, only its hp and pot heads), unused if the checkpoint already has outcome heads.
+    # With skip_easy, at the first frame of a skip_rooms fight entered right after route choice in a full run, if the auxiliary head's win prob >= skip_p, the encounter is not in skip_blacklist (by prefix),
+    # and the game is not "fully real" (chosen at start with prob skip_real_runs), skip it with prob skip_prob: draw post-fight HP from the outcome head (plus a calibration bias rolling per (act, room)
+    # at rate skip_hp_ema), draw each potion's use from the potion head, and send the engine a resolve request to end the fight; this frame is not added to the trajectory, and the segment step count is padded with the fight type's average steps.
+    # Fights with potions held are only skipped from version skip_pot_from (None = no limit); skip_from = first version to skip (None = no limit)
+    # Luck correction for chance events (AIVAT-style control variate; Ironclad decision record 20; off by default, behaviour identical to before):
+    # when an actor chooses "end turn" in a luck_cv_rooms fight, it saves the state in the engine (slot luck_cv_slot), reseeds luck_cv_k times with public info
+    # (reseed, keeping the known draw-pile top) and takes the action each time, estimating the next-step value V̄ "under average luck" with the same network, then restores and takes the real step.
+    # In GAE the learner uses V̄ instead of the real next value V(s') in this step's δ: same expectation, minus the enemy-turn and draw luck γ(V(s') − V̄).
+    # No correction if the real step or any rollout ends the fight (game over, left combat) (such outcomes are nearly deterministic given state and action, see record 20).
+    # luck_cv_rooms: comma-separated room types; "boss" = Boss fights only (full-run Boss rooms, practice Boss slots and chains), "boss,elite" adds elites, "all" = every fight;
+    # the log records luck per version (steps, luck magnitude, δ before/after correction)
     luck_cv: bool = False
     luck_cv_k: int = 4
     luck_cv_rooms: str = "boss"
     luck_cv_slot: int = 7
-    luck_cv_apply: bool = True      # False 时只量不用：采集端照样推演、学习端日志照样记运气有多大，优势与价值目标不改
+    luck_cv_apply: bool = True      # False = measure only: actors still roll out and the learner still logs luck magnitude, but advantages and value targets are unchanged
     co_heads: bool = False
     co_lr: float = 1e-3
     co_init: str = ""
@@ -521,47 +519,47 @@ class TrainConfig:
     skip_pot_from: int | None = None
     skip_from: int | None = None
     skip_hp_ema: float = 0.02
-    # 阶段式策略梯度（PPG，Cobbe 等 2021；决策记录 266，默认关）：ppg_every > 0 时每版从入训步里抽 ppg_keep 存下（局面、回报、辅助头标签），
-    # 每 ppg_every 版做一次辅助阶段：先固定分块记下当时的策略概率，再训 ppg_epochs 遍“价值损失（同 PPO 里的数值头、分类头、辅助头）
-    # + ppg_beta_clone × KL(当时的策略 ‖ 现在的策略)”，让价值多训几遍而策略输出不动；ppg_pi_vf 为策略阶段 PPO 损失里价值项的倍数（1 为不变）
+    # Phasic policy gradient (PPG, Cobbe et al. 2021; decision record 266, off by default): with ppg_every > 0, each version stores ppg_keep training steps (state, return, auxiliary labels),
+    # and every ppg_every versions runs an auxiliary phase: record current policy probs in fixed chunks, then train ppg_epochs passes of "value loss (scalar, categorical and auxiliary heads as in PPO)
+    # + ppg_beta_clone x KL(recorded policy ‖ current policy)", giving value more passes while keeping policy outputs fixed; ppg_pi_vf scales the value term in the policy-phase PPO loss (1 = unchanged)
     ppg_every: int = 0
     ppg_keep: float = 0.25
     ppg_epochs: int = 2
     ppg_beta_clone: float = 1.0
     ppg_pi_vf: float = 1.0
-    # 梯度分解（诊断用，决策记录 261 补记）：打开时第一次更新只算各项损失对主干的梯度（grad_decomp_mb 个小批），写 run_dir/grad_decomp.json 后退出，不更新参数
+    # Gradient decomposition (diagnostic, decision record 261 addendum): when on, the first update only computes each loss term's trunk gradient (grad_decomp_mb minibatches), writes run_dir/grad_decomp.json and exits without updating params
     grad_decomp: bool = False
     grad_decomp_mb: int = 8
-    # 策略损失里非战斗决策的权重（优势与战斗步分开标准化）。2.0 → 1.0（第 9,400 版回退后起）：
-    # 局外决策有了自己的策略头和价值头，不再需要靠加权抢梯度；加权放大了噪声大的局外优势，是跑偏的嫌疑之一
+    # Weight of out-of-combat decisions in the policy loss (advantages normalized separately from combat steps). 2.0 -> 1.0 (since the v9,400 rollback):
+    # out-of-combat decisions have their own policy and value heads and no longer need extra weight; weighting amplified noisy out-of-combat advantages and was a suspect in the regression
     macro_pi_coef: float = 1.0
-    # 牌组打分：网络的一个输出头，从局面视图（牌组、遗物、药水、血量）预测打这一幕 Boss 的成绩，
-    # 标签来自真实快照的 Boss 练习：打赢为 1，打输为 phi_dmg_weight × 打掉的 Boss 血量比例。
-    # 整局里同一幕内相邻两个非战斗决策之间打分的变化 × deck_shaping 记为奖励，记在前一个决策上（抓了好牌、删了坏牌、休息回血都直接得分）
-    # 1.0 → 0（第 9,400 版回退后起）：标签来自当前策略自己打 Boss 练习的成绩，策略一变标准就跟着漂，
-    # 可能形成“越练越差”的循环；局外决策的价值头本身就在估计同一件事。打分头仍按标签训练，只用于看板上的校准诊断
+    # Deck scoring: a network output head predicting, from a state view (deck, relics, potions, HP), how this deck fares against the act Boss;
+    # labels from real-snapshot Boss practice: 1 for a win, phi_dmg_weight x fraction of Boss HP removed for a loss.
+    # The change in score between consecutive out-of-combat decisions within an act x deck_shaping is a reward credited to the earlier decision (good picks, removing bad cards and resting score directly)
+    # 1.0 -> 0 (since the v9,400 rollback): labels come from the current policy's own Boss practice, so the standard drifts with the policy
+    # and may form a "worse and worse" loop; the out-of-combat value head already estimates the same thing. The scoring head still trains on labels, used only for calibration diagnostics on the dashboard
     deck_shaping: float = 0.0
     phi_dmg_weight: float = 0.6
-    phi_buffer: int = 20000         # 学习进程保留最近多少条打分标签
-    phi_batch: int = 512            # 每次更新用多少条标签训练一步打分头
-    phi_coef: float = 1.0           # 打分损失（二元交叉熵）的权重
-    # 打分头改为独立诊断器（决策记录 179，用户 2026-10-29 排为下一项单项改动）：编码器不回传打分损失的梯度，
-    # 打分头用自己的 Adam；主干参数与主优化器状态不受它影响。False 为原来的共享梯度做法
+    phi_buffer: int = 20000         # most recent scoring labels kept in the learner
+    phi_batch: int = 512            # labels per scoring-head training step per update
+    phi_coef: float = 1.0           # weight of the scoring loss (binary cross-entropy)
+    # Scoring head as an independent diagnostic (decision record 179): the encoder gets no gradient from the scoring loss,
+    # and the head has its own Adam, so trunk params and main optimizer state are unaffected. False = the original shared-gradient approach
     phi_detach: bool = False
-    phi_warmup: int = 150           # 打分头训练满这么多步之后才开始给奖励
-    phi_holdout: bool = False       # 牌组打分的区分能力诊断（新标签进训练前先打分，记 phi_fresh）；2026-10-26 用户决定先关掉，之后再做
-    # 搜索蒸馏（2026-10-27 起，见 distill.py）：A 上的 Boss 战确定化搜索产出标签，每次 PPO 更新之后抽一批训练一步策略。
-    # distill_on 打开收标签与一致率诊断；distill_coef 为 0 时只诊断、不训练
+    phi_warmup: int = 150           # scoring head training steps before it starts giving rewards
+    phi_holdout: bool = False       # deck-scoring discrimination diagnostic (score new labels before training on them, logged as phi_fresh); off for now (user decision 2026-10-26)
+    # Search distillation (since 2026-10-27, see distill.py): determinized Boss-fight search on A produces labels; after each PPO update a batch trains one policy step.
+    # distill_on enables label collection and agreement diagnostics; with distill_coef 0 diagnostics only, no training
     distill_on: bool = False
-    distill_coef: float = 1.0       # 加权交叉熵的权重（单独一步，与牌组打分头同样的做法）
-    distill_batch: int = 128        # 每次更新抽多少条
-    distill_same_w: float = 0.2     # 没改选的标签的权重（改选了的为 1）
-    distill_max_age: int = 2000     # 标签比当前版本旧超过这么多版就丢掉（产出标签的检查点版本计）
-    distill_cap: int = 60000        # 缓冲最多保留多少条（每条在内存里约 9 KB）
-    distill_poll_s: float = 30.0    # 每隔多少秒收一次新标签
-    # 其他
+    distill_coef: float = 1.0       # weight of the weighted cross-entropy (a separate step, same approach as the deck-scoring head)
+    distill_batch: int = 128        # labels sampled per update
+    distill_same_w: float = 0.2     # weight of unchanged labels (changed ones get 1)
+    distill_max_age: int = 2000     # drop labels more than this many versions older than current (by producing checkpoint version)
+    distill_cap: int = 60000        # max labels in the buffer (~9 KB each in memory)
+    distill_poll_s: float = 30.0    # seconds between label collections
+    # Other
     total_steps: int = 10_000_000
-    save_every: int = 20            # 每隔多少次更新存检查点
+    save_every: int = 20            # save a checkpoint every N updates
     log_every: int = 1
     seed: int = 0
     model: ModelConfig = field(default_factory=ModelConfig)
@@ -599,7 +597,7 @@ class TrainConfig:
         return dataclasses.asdict(self)
 
     def cut_flags(self, evaluating: bool = False) -> dict:
-        """reset 请求里的两个截断开关（局面重复截断、跨回合无进展判输）；evaluating 时判输线用 eval_stall_turns（没给时同 stall_turns）。
-        都关时为空，请求与原来完全相同。"""
+        """The two truncation switches for reset requests (repeated-state truncation, no-progress loss); when evaluating the loss threshold uses eval_stall_turns (stall_turns if not given).
+        Empty when both are off, leaving requests identical to before."""
         st = self.eval_stall_turns if evaluating and self.eval_stall_turns is not None else self.stall_turns
         return {**({"loop_cut": True} if self.loop_cut else {}), **({"stall_turns": int(st)} if st and st > 0 else {})}

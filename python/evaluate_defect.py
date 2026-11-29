@@ -1,4 +1,4 @@
-"""评测入口：python -I evaluate_defect.py --checkpoint ... 或 --random，参数见 sts2rl/evaluate.py。"""
+"""Evaluation entry point: python -I evaluate_defect.py --checkpoint ... or --random; options in sts2rl/evaluate.py."""
 import os
 import sys
 

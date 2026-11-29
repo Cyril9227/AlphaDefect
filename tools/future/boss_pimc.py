@@ -1,41 +1,40 @@
-"""未来推演方案初测之一：第三幕双 Boss 题上的公开信息 PIMC 老师（2026-11-16）。
+"""First future-rollout trial: a public-information PIMC teacher on the act 3 double-boss questions.
 
-依据 reports/2026-11-15_未来推演上下文与低算力规划（下称“报告”）第 8 节阶段 1：先证明老师强于当前强基线（愚者 L1000），
-再谈蒸馏或候选未来上下文。用户：“现在B机器空着，请你充分利用B机器对这些方案做初步测试，然后选一个你觉得最靠谱的方案实践于愚者训练”。
+Goal (phase 1 of the future-rollout plan): first show that the teacher beats the current strong baseline (Fool L1000),
+before considering distillation or candidate future context.
 
-题目：L1000 千种池（W1 前 1,000 个种子）整局评测里打到第三幕第一个 Boss 时记下的开打前快照（ability_test 结果的 boss3 项），
-连打两个 Boss（同 tools/boss3_exam.py 与训练的连打练习）。“实机”是战斗模式的一局，用题目自己的种子。
+Questions: pre-fight snapshots taken when L1000's full-game evaluation on its 1000-seed pool (first 1,000 seeds of W1) reached the first act 3 boss (the boss3 entry of ability_test results),
+fighting both bosses back to back (as in tools/boss3_exam.py and the training drill). The "real" game is one combat-mode game with the question's own seed.
 
-快速“复制”：战斗模式开局只需要这场战斗的快照，所以推演的每个世界 = reset（同一题）+ replay（这场战斗里已走的动作）+ reseed（换掉以后所有随机数、
-重洗抽牌堆）+ first（要比较的候选），一次往返，不用像直播那样从整局开头重放（engine/Sts2SimServe/直播接入.md）。
-PIMC 照直播的无头搜索（python/sts2rl/headless_search.py 的 _search，sls2-live113）：最想选的项概率 < tau 才搜，前 k 个候选（各 ≥ pmin），
-共同随机数逐轮减半，走候选后贪心推演 leaf 步用价值头估值，与贪心逐世界配对、平均差超过 z 个标准误才改选。
+Fast "copying": combat mode needs only this fight's snapshot to start, so each rollout world = reset (same question) + replay (actions taken so far this fight) + reseed (replace all future RNG,
+reshuffle the draw pile) + first (the candidate to compare), in one round trip, without replaying from the start of the run as live play does.
+PIMC follows live play's headless search (_search in python/sts2rl/headless_search.py): search only when the top choice's probability < tau, top k candidates (each >= pmin),
+common random numbers with successive halving, greedy rollout for leaf steps after the candidate scored by the value head, paired world by world against greedy; switch only if the mean difference exceeds z standard errors.
 
-每个搜过的根记一行标签（根帧原始字节、候选、各世界得分与叶子读数），给后面的离线学习对照用（tools/future/heads.py）。
---temp > 0 且 --no-search 时按温度采样出手、逐步存帧（同策略采样数据，给“只用真实所选动作的未来标签”那一组）。
+Each searched root records one label line (raw root frame bytes, candidates, per-world scores and leaf readouts) for later offline learning comparisons (tools/future/heads.py).
+With --temp > 0 and --no-search, actions are sampled with temperature and frames saved step by step (on-policy data for the "future labels from the actually chosen action only" group).
 
-推演的几个可选开关（2026-11-16，引擎的局面复制，engine/Sts2Headless/Engine/Clone/；默认全关，默认行为与以前完全相同）：
-  --worlds clone：世界不再 reset + replay。每个推演进程先跟到根局面——第一次 reset + replay 到根并顺手存进槽位 0（"snapshot":0），
-      之后 restore 上一个根 + replay 实机新走的几步 + "snapshot":0；然后每个世界 {"op":"restore","slot":0,"reseed":s,"first":c}，接着照常推演。
-      跟根的请求与这个进程这一轮第一个世界的请求一起发出（不多等一次往返）。规则上与 replay 完全等价（tools/clone/clone_fidelity.py 验收：
-      恢复出的每一帧与 reset + replay 逐字节相同），帧相同则网络的出手、估值相同，搜索结果（各世界得分、改选、胜负）应当一模一样。
-  --async：一轮里不再等最慢的进程锁步。哪个世界的帧到了，就和同一时刻已经到了的帧一起合成一批过网络，算完立刻发下一步。
-      同一组世界（候选 × 种子）、同样的种子和步数规则、轮与轮之间照旧等齐（逐轮减半要用上一轮的结果），所以与锁步版统计等价；
-      唯一的差别是每批合成的帧不同，网络前向的浮点结果可能在最后几位不同（批里补齐的长度不同），出手的最大项碰上几乎打平时可能翻转，
-      所以单个世界的得分不保证逐位相同（锁步版换个推演进程数也一样会变：批的组成跟着变）。
-      --async-wait 毫秒：第一个帧到了之后最多再等这么久凑批（默认 0 为纯异步）。CPU 推理时网络前向是瓶颈，纯异步每批的行数变少、前向次数变多，
-      不一定更快；工作进程多、引擎耗时参差（如带重放）或用 GPU 时才明显得益。
-  --auto-single：推演请求带 "auto_single":N（N 为离叶子估值还剩几步，不越过叶子那一帧），只有一个候选的决策由引擎自己走过（帧的附加信息 auto_steps 为走了几步），
-      省掉这些帧的编码与网络前向。计步为 1 + auto_steps，且自动走不越过第 leaf 帧（引擎 auto_single 带上限），估值的那一帧与逐步走相同。
-      （剩下的差别只来自网络前向的批组成不同带来的浮点误差，见 pimc_compare 的说明。）
-  --keep-top：世界的 reseed 带 "keep_top":true，已知的抽牌堆顶（被效果放到顶部、玩家知道位置的牌）不洗。改变世界的分布（更接近玩家知道的信息）。
-  --infer：推理路径（默认空，原路径 net(batch) + no_grad）。"fp32" 为推理专用前向 InferEngine；"unix:/tmp/pimc.sock" 为共用推理进程
-      （先 tools/pimc_infer.py serve 起，分片带 --device cpu，不载网络、不建显卡上下文；显存 16 份 → 1 份）。精度保持 fp32（fp16/bf16 会改决策），
-      结论与测量见 reports/PIMC推理侧提速.md。
-  环境变量 STS2_TIMING=1 时引擎在退出时把各项耗时写进 engine_s{分片}.log（[timing] 行）。
+Optional rollout switches (using the engine's state cloning, engine/Sts2Headless/Engine/Clone/; all off by default, and the default behavior is unchanged):
+  --worlds clone: worlds no longer reset + replay. Each rollout process first catches up to the root: the first time it resets + replays to the root and saves it to slot 0 ("snapshot":0),
+      afterwards it restores the previous root + replays the real game's new steps + "snapshot":0; then each world is {"op":"restore","slot":0,"reseed":s,"first":c} and rolls out as usual.
+      The catch-up requests are sent together with the process's first world of the round (no extra round trip). It is rule-equivalent to replay (verified by tools/clone/clone_fidelity.py:
+      every restored frame is byte-identical to reset + replay); identical frames give identical network actions and values, so search results (world scores, switches, outcomes) should match exactly.
+  --async: rounds no longer wait in lockstep for the slowest process. Whenever a world's frame arrives, it is batched with the frames already there, run through the network, and the next step is sent at once.
+      The same worlds (candidates x seeds), seeds and step rules are used, and rounds still synchronize (successive halving needs the previous round), so it is statistically equivalent to lockstep;
+      the only difference is batch composition, so network floating-point output may differ in the last bits (different padding lengths), and the argmax action may flip on near ties,
+      so individual world scores are not guaranteed bit-identical (lockstep also changes with the rollout process count, since batches change).
+      --async-wait MS: after the first frame arrives, wait at most this long to fill the batch (default 0 = pure async). With CPU inference the forward pass is the bottleneck; pure async gives smaller batches and more forwards,
+      so it is not always faster; it clearly helps with many workers, uneven engine times (e.g. with replay) or a GPU.
+  --auto-single: rollout requests carry "auto_single":N (N = steps left until the leaf evaluation, never past the leaf frame); single-candidate decisions are stepped by the engine itself (frame extra info auto_steps gives how many),
+      saving encoding and network forwards for those frames. Steps count as 1 + auto_steps, and auto-stepping never passes frame leaf (the engine caps auto_single), so the evaluated frame is the same as stepping one by one.
+      (The remaining difference is only floating-point noise from different batch composition; see pimc_compare.)
+  --keep-top: world reseeds carry "keep_top":true, so the known top of the draw pile (cards placed on top by effects, whose position the player knows) is not shuffled. This changes the world distribution (closer to what the player knows).
+  --infer: inference path (default empty = original net(batch) + no_grad). "fp32" is the inference-only forward InferEngine; "unix:/tmp/pimc.sock" is a shared inference process
+      (start tools/pimc_infer.py serve first; shards use --device cpu, load no network and create no GPU context; GPU memory goes from 16 copies to 1). Keep fp32 (fp16/bf16 change decisions).
+  With env var STS2_TIMING=1 the engine writes per-item timings to engine_s{shard}.log on exit ([timing] lines).
 
   build：python3 tools/future/boss_pimc.py build --runs '/root/ens_fool/L1/runs_s*.jsonl' --out items.json
-  run：  .venv/bin/python -I tools/future/boss_pimc.py run --items items.json --ckpt L1000.pt --out 目录 --shard 0/16 [--no-search] [--temp 1 --save-frames]
+  run:   .venv/bin/python -I tools/future/boss_pimc.py run --items items.json --ckpt L1000.pt --out DIR --shard 0/16 [--no-search] [--temp 1 --save-frames]
          [--worlds clone] [--async] [--auto-single] [--keep-top]
 """
 from __future__ import annotations
@@ -64,13 +63,13 @@ if os.environ.get("STS2_DOTNET"):
     _env.DOTNET = Path(os.environ["STS2_DOTNET"])
 DEFAULT_DLL = os.environ.get("STS2_DLL")
 
-EXTRA = {"loop_cut": True, "stall_turns": 20}       # 同评测（eval_stall_turns 20）
+EXTRA = {"loop_cut": True, "stall_turns": 20}       # same as evaluation (eval_stall_turns 20)
 MODE_COMBAT = 0
 
 
 def build(a) -> None:
-    """--key boss3（默认）：第三幕第一个 Boss 战前的快照 + 两个 Boss，连打；题号按读到的先后。
-    --key boss1 / boss2（2026-11-17，ability_test --boss-snaps 的结果）：第一 / 二幕 Boss 战前的快照，单打这一场；给了 --seeds 时按种子池里的顺序编号。"""
+    """--key boss3 (default): snapshot before the first act 3 boss + both bosses, back to back; questions numbered in reading order.
+    --key boss1 / boss2 (from ability_test --boss-snaps): snapshot before the act 1 / act 2 boss, this fight only; with --seeds, numbered in seed-pool order."""
     act = {"boss1": 0, "boss2": 1, "boss3": 2}[a.key]
     rows = []
     for f in sorted(glob.glob(a.runs)):
@@ -93,7 +92,7 @@ def build(a) -> None:
             spec["next_encounter"] = b["next_encounter"]
         items.append({"id": len(items), "seed": r["seed"], "run_win": int(r["win"]), "hp": b.get("hp"), "max_hp": b.get("max_hp"), "spec": spec})
     Path(a.out).write_text(json.dumps({"from": a.runs, "key": a.key, "items": items}, ensure_ascii=False), encoding="utf-8")
-    print(f"{len(items)} 题（整局里通关 {sum(i['run_win'] for i in items)}）→ {a.out}")
+    print(f"{len(items)} questions ({sum(i['run_win'] for i in items)} won the full game) -> {a.out}")
 
 
 class Runner:
@@ -107,13 +106,13 @@ class Runner:
         self.version = int(blob.get("version", 0))
         remote = (a.infer or "").startswith("unix:")
         if remote and a.residual:
-            raise SystemExit("--residual 挂在本地网络上，共用推理进程（--infer unix:…）里没有；要用就给 pimc_infer.py serve 加同样的挂法")
+            raise SystemExit("--residual attaches to the local network and is not available in the shared inference process (--infer unix:...); add the same hook to pimc_infer.py serve to use it")
         net = None
-        if not remote:      # 共用推理进程时本分片不载网络、不建显卡上下文（reports/PIMC推理侧提速.md 第九节）
+        if not remote:      # with a shared inference process this shard loads no network and creates no GPU context
             net = PolicyValueNet(ModelConfig(**blob["config"]["model"])).eval().to(a.device)
             state = blob.get("ema_state") if a.ema and blob.get("ema_state") else blob["state"]
-            # 换游戏版本的旧检查点（2026-11-21，论文补充实验：故障机器人 v0.111.0 的网络在 v0.113.1 上搜索）：同 tools/ability_test.load_net，
-            # 内容先验按特征名对齐、检查点之后追加的词表行清零。在当前版本练的检查点（content_names 相同、vocab_n 等于词表大小）上两步都不起作用
+            # Old checkpoints from another game version (e.g. a Defect v0.111.0 network searching on v0.113.1): as in tools/ability_test.load_net,
+            # content priors are aligned by feature name and vocab rows added after the checkpoint are zeroed. Both steps are no-ops for checkpoints trained on the current version (same content_names, vocab_n equal to the vocab size)
             load_state(net, state, blob.get("content_names"))
             from sts2rl.catalog import Catalog
             from sts2rl.model import zero_new_vocab
@@ -121,13 +120,13 @@ class Runner:
             if old_n < vocab_n:
                 with torch.no_grad():
                     n_unk = zero_new_vocab(net, old_n, vocab_n)
-                print(f"词表 {old_n} → {vocab_n} 项：新增 ID 的嵌入行已清零（其中 {n_unk} 个旧版记 <unk> 的取 <unk> 那一行）", flush=True)
+                print(f"vocab {old_n} -> {vocab_n} entries: embedding rows of new IDs zeroed ({n_unk} of them, formerly <unk>, take the <unk> row)", flush=True)
         self.net = net
         self.residual = None
         if a.residual:
             from future_heads import attach_residual
             self.residual = attach_residual(net, a.residual, a.device, scale=a.residual_scale)
-        # 推理路径（--infer，sim_pimc.make_evaluator）：空为原路径 net(batch)；"fp32" 等为 InferEngine；"unix:路径" 为共用推理进程
+        # inference path (--infer, sim_pimc.make_evaluator): empty = original net(batch); "fp32" etc. = InferEngine; "unix:PATH" = shared inference process
         self.ev = X.make_evaluator(a.infer or None, net, a.device, policy_mode=MODE_COMBAT, value_mode=MODE_COMBAT, strip_priv=True)
         self.P = X.PimcParams(tau=a.tau, k=a.k, sims0=a.sims0, rounds=a.rounds, leaf=a.leaf, z=a.z)
         log = open(os.path.join(a.out, f"engine_s{a.k_shard}.log"), "ab")
@@ -135,7 +134,7 @@ class Runner:
         self.real = _Process(dll, log)
         self.workers = [] if a.no_search else [_Process(dll, log) for _ in range(a.procs)]
         self.rng = np.random.default_rng(1000003 * (a.policy_seed or 0) + a.k_shard)
-        # --worlds clone：每个推演进程槽位 0 里是哪个根（(题目键, 根之前走过的动作数)）；None 为还没有或已作废
+        # --worlds clone: which root each rollout process holds in slot 0 ((question key, actions taken before the root)); None = none yet or invalidated
         self.wroot: list = [None] * len(self.workers)
         self.cur_key = None
         self.sel = None
@@ -144,9 +143,9 @@ class Runner:
             self.warm()
 
     def warm(self) -> None:
-        """--warm：推演进程先各自开一局、走一次 replay + reseed + first（.NET 第一次跑要 JIT），--worlds clone 时再拍一次快照、恢复一次
-        （第一次拍快照要找一遍静态根，约 0.4 秒）。不影响之后的结果（clone 模式下槽位 0 作废，第一个根照样从 reset 跟）；只让计时不含这些一次性开销。"""
-        # 只走一步（开局第一个候选），不会走到战斗结束；clone 时就在这一步顺手拍快照
+        """--warm: each rollout process first starts a game and does one replay + reseed + first (.NET JIT on first run); with --worlds clone it also takes and restores one snapshot
+        (the first snapshot scans static roots, about 0.4 s). Results are unaffected (in clone mode slot 0 is invalidated and the first root still catches up from reset); it only keeps these one-off costs out of the timings."""
+        # take one step only (the first candidate at game start), never reaching combat end; in clone mode take the snapshot at this step
         warm = {"op": "reset", "mode": "combat", "spec": {"character": "FOOL", "ascension": 10, "seed": "WARM", "act": 2, "encounter": "QUEEN_BOSS"},
                 **EXTRA, "labels": False, "replay": [], "reseed": 1, "first": 0}
         if self.a.worlds == "clone":
@@ -161,7 +160,7 @@ class Runner:
         for wk in self.workers:
             for _ in range(4 if self.a.worlds == "clone" else 1):
                 try:
-                    wk.recv()       # 原始字节，不解析（drop 的回复是 JSON）
+                    wk.recv()       # raw bytes, not parsed (the drop reply is JSON)
                 except EngineError:
                     pass
         self.wroot = [None] * len(self.workers)
@@ -187,7 +186,7 @@ class Runner:
         return bool(p[order[0]] < self.P.tau and sum(1 for k in order[: self.P.k] if p[k] >= self.P.pmin) > 1)
 
     def search(self, base: dict, hist: list[int], root, p: np.ndarray, dec_seed: int) -> dict:
-        """PIMC（同 headless_search._search）；另记每个世界的叶子读数。"""
+        """PIMC (same as headless_search._search), also recording each world's leaf readouts."""
         P, X = self.P, self.X
         t0 = time.perf_counter()
         order = np.argsort(-p)
@@ -231,13 +230,13 @@ class Runner:
                 "errors": errors, "ms": round((time.perf_counter() - t0) * 1000.0, 1)}
 
     def _world_reqs(self, j: int, w: dict, base: dict, hist: list[int]) -> list[dict]:
-        """把世界 w 交给第 j 个推演进程要发的请求：最后一个的回复是这个世界的第一帧，之前的（跟根）回复丢掉。"""
+        """Requests to send to rollout process j for world w: the last reply is the world's first frame; earlier (catch-up) replies are discarded."""
         a = self.a
         rs = {"reseed": int(w["seed"]) & 0xFFFFFFFF, "first": int(w["cand"])}
         if a.keep_top:
             rs["keep_top"] = True
-        # 战后奖励也确定化（2026-11-17，直播会话找到的漏口：Reseed 只换整局随机数流，推演走到战后奖励帧时看到的是真实的金币、药水、遗物；
-        # 引擎 RunSession.ReseedRewards）。默认开；--no-reseed-rewards 复现旧结果。旧引擎不认这个键，照旧（漏口还在）
+        # Also randomize post-combat rewards: Reseed only replaces the run RNG stream, so a rollout reaching the reward frame would see the real gold, potions and relics
+        # (engine RunSession.ReseedRewards). On by default; --no-reseed-rewards reproduces old results. Older engines ignore this key (the leak remains)
         if getattr(a, "reseed_rewards", True):
             rs["rewards"] = True
         if a.auto_single:
@@ -255,8 +254,8 @@ class Runner:
         return pre + [{"op": "restore", "slot": 0, **rs}]
 
     def _auto_cap(self, steps: int):
-        """auto_single 最多自动走几步：已收到 steps 帧，这次请求回来的是第 steps + 1 帧，自动走 k 步后是第 steps + 1 + k 帧；
-        不越过第 leaf 帧（叶子估值的那一帧，原来逐步走时在这一帧估值），计步与逐步走完全相同。没有叶子估值时不限。"""
+        """Max steps auto_single may take: steps frames received so far, this request returns frame steps + 1, and after k auto steps it is frame steps + 1 + k;
+        never pass frame leaf (the leaf evaluation frame, where step-by-step play evaluates), so step counting matches stepping one by one exactly. Unlimited without leaf evaluation."""
         return max(0, self.P.leaf - steps - 1) if self.P.leaf else True
 
     def _dispatch(self, j: int, w: dict, base: dict, hist: list[int], left0: float) -> None:
@@ -267,13 +266,13 @@ class Runner:
             self.workers[j].send(r)
 
     def _take(self, j: int, w: dict) -> str:
-        """读第 j 个进程的一个回复。返回 "skip"（跟根的回复，已丢掉）、"dead"（这个世界作废，回复已读完）、"frame"（w["frame"] 已更新）。"""
+        """Read one reply from process j. Returns "skip" (catch-up reply, discarded), "dead" (this world is invalidated, reply fully read) or "frame" (w["frame"] updated)."""
         o, _, err = self.recv(self.workers[j])
         self.stat["replies"] += 1
         if w["skip"] > 0:
             w["skip"] -= 1
             if err:
-                # 跟根失败：槽位 0 不可信，这个世界作废（之后那个 restore 的回复照样要读掉）；下次这个进程从 reset 重新跟
+                # catch-up failed: slot 0 is untrusted and this world is invalidated (the following restore reply must still be read); next time this process catches up from reset
                 w["error"] = err
                 self.wroot[j] = None
             return "skip"
@@ -290,13 +289,13 @@ class Runner:
             k = int(o.extra.get("auto_steps", 0))
             self.stat["auto_steps"] += k
             if self.P.leaf and w["steps"] < self.P.leaf < w["steps"] + 1 + k:
-                self.stat["overshoot"] += 1      # 第 leaf 步落在被自动走过的单候选帧上（估值改在之后第一个多候选的帧）
+                self.stat["overshoot"] += 1      # step leaf landed on an auto-stepped single-candidate frame (evaluation moves to the next multi-candidate frame)
             n += k
         w["steps"] += n
         return "frame"
 
     def _judge(self, w: dict, stage: int) -> bool:
-        """世界的新帧：打完了或步数超限就记分（返回 False），否则记下敌人剩余生命、要网络出手（返回 True）。"""
+        """New frame for a world: score it if finished or over the step limit (return False); otherwise record enemy HP left and request a network action (return True)."""
         P, X = self.P, self.X
         o = w["frame"]
         if X.combat_over(o):
@@ -310,7 +309,7 @@ class Runner:
         return True
 
     def _act(self, ask: list[int], busy: dict) -> None:
-        """一批要出手的世界合成一次前向；到 leaf 步的记叶子估值，其余发下一步。"""
+        """Batch the worlds that need an action into one forward; worlds at step leaf get a leaf value, the rest get their next step sent."""
         P = self.P
         leaf = [bool(P.leaf) and busy[j]["steps"] >= P.leaf for j in ask]
         acts, vals = self.ev.rollout([busy[j]["frame"] for j in ask], leaf, [(busy[j]["seed"], busy[j]["steps"]) for j in ask])
@@ -382,8 +381,8 @@ class Runner:
                         self.workers[j].send({"op": "step", "action": int(a_)})
 
     def _run_worlds_new(self, worlds: list[dict], base: dict, hist: list[int], root) -> None:
-        """带可选开关（--worlds clone、--async、--auto-single、--keep-top）的推演。不带 --async 时与上面的锁步版一步一步对应：
-        每一轮先把空闲进程派满，再按进程顺序把忙着的都读一遍、合成一批过网络、发下一步。"""
+        """Rollouts with the optional switches (--worlds clone, --async, --auto-single, --keep-top). Without --async it matches the lockstep version above step for step:
+        each round first fills idle processes, then reads every busy process in order, batches them through the network and sends the next steps."""
         stage = int(root.header[23])
         left0 = self.X.enemy_left(root)
         queue = list(worlds)
@@ -406,8 +405,8 @@ class Runner:
                 break
             ask = []
             if self.a.async_:
-                # 等到至少一个进程有回复；同一时刻已经到了的都收下，合成一批。--async-wait > 0 时第一个到了之后再等最多这么多毫秒，
-                # 让其余忙着的进程也赶上这一批（网络前向是瓶颈、每批行数太少时用；0 为纯异步）
+                # wait until at least one process replies, take everything already arrived and batch it. With --async-wait > 0, after the first arrives wait up to that many ms
+                # so other busy processes can join this batch (useful when the forward pass is the bottleneck and batches are too small; 0 = pure async)
                 ready = {key.data for key, _ in self.sel.select()}
                 if self.a.async_wait > 0:
                     deadline = time.perf_counter() + self.a.async_wait / 1000.0
@@ -452,8 +451,8 @@ class Runner:
     def play(self, item: dict, lab_fh, frame_fh) -> dict:
         a, X, torch = self.a, self.X, self.torch
         base = {"op": "reset", "mode": "combat", "spec": item["spec"], **EXTRA}
-        self.cur_key = (item["id"], item["spec"].get("seed"))       # --worlds clone：根换了题就从 reset 重新跟
-        # --privileged（2026-11-17，公开信息价值头的训练数据）：只给实机开局要特权特征（抽牌顺序等，同训练采集），推演世界照旧不要
+        self.cur_key = (item["id"], item["spec"].get("seed"))       # --worlds clone: a new question means catching up from reset again
+        # --privileged (training data for the public-information value head): only the real game requests privileged features (draw order etc., as in training collection); rollout worlds still do not
         self.real.send({**base, "labels": False, **({"privileged": True} if getattr(a, "privileged", False) else {})})
         o, raw, err = self.recv(self.real)
         hist: list[int] = []
@@ -493,7 +492,7 @@ class Runner:
             if o is not None and not X.combat_over(o):
                 left = X.enemy_left(o)
             if nsteps > a.cap:
-                err = "步数超上限"
+                err = "step limit exceeded"
         if err is not None:
             out = {"id": item["id"], "win": 0, "stuck": 1, "err": err, "stage2": int(stage_max >= 1), "steps": nsteps}
         else:
@@ -502,7 +501,7 @@ class Runner:
                    "hp": int(o.hp), "steps": nsteps}
         out.update(searches=nsearch, changed=nchange, s=round(time.perf_counter() - t0, 1))
         if a.worlds != "replay" or a.async_ or a.auto_single or a.keep_top:
-            out["stat"] = dict(self.stat)       # 推演的计数（只在带可选开关时记，默认输出不变）
+            out["stat"] = dict(self.stat)       # rollout counters (only recorded with optional switches; default output unchanged)
             self.stat = {k: 0 for k in self.stat}
         if frame_fh is not None:
             out["traj"] = traj
@@ -529,7 +528,7 @@ def run(a) -> None:
                 d = json.loads(l)
                 done.add((d["id"], d.get("rep", 0)))
     todo = [(it, r) for it, r in todo if (it["id"], r) not in done]
-    print(f"分片 {k}/{n}：{len(todo)} 题待打", flush=True)
+    print(f"shard {k}/{n}: {len(todo)} questions to play", flush=True)
     if not todo:
         return
     R = Runner(a)
@@ -549,17 +548,17 @@ def run(a) -> None:
             if frames:
                 frames.flush()
             if i % 10 == 0:
-                print(f"{time.strftime('%H:%M:%S')} 分片 {k}：{i + 1}/{len(todo)}，{time.time() - t0:.0f} 秒", flush=True)
+                print(f"{time.strftime('%H:%M:%S')} shard {k}: {i + 1}/{len(todo)}, {time.time() - t0:.0f} s", flush=True)
     finally:
         R.close()
-    print("完", flush=True)
+    print("done", flush=True)
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("build"); b.add_argument("--runs", required=True); b.add_argument("--out", required=True)
-    b.add_argument("--key", default="boss3", choices=["boss1", "boss2", "boss3"]); b.add_argument("--seeds", default="", help="种子池文件：题号按池里的顺序")
+    b.add_argument("--key", default="boss3", choices=["boss1", "boss2", "boss3"]); b.add_argument("--seeds", default="", help="seed pool file: questions numbered in pool order")
     r = sub.add_parser("run")
     r.add_argument("--items", required=True); r.add_argument("--ckpt", required=True); r.add_argument("--out", required=True)
     r.add_argument("--dll", default=DEFAULT_DLL, required=DEFAULT_DLL is None)
@@ -567,20 +566,20 @@ def main() -> None:
     r.add_argument("--shard", default="0/1"); r.add_argument("--procs", type=int, default=8)
     r.add_argument("--no-search", action="store_true"); r.add_argument("--temp", type=float, default=0.0); r.add_argument("--policy-seed", type=int, default=0)
     r.add_argument("--save-frames", action="store_true"); r.add_argument("--reps", type=int, default=1); r.add_argument("--limit", type=int, default=0)
-    r.add_argument("--privileged", action="store_true", help="实机开局带特权特征（存帧给公开信息价值头当老师读数用；出手照旧去掉特权）")
-    r.add_argument("--item-mod", default="", help="只打 id %% m == r 的题（m:r；r 前加 ! 为不等于）")
+    r.add_argument("--privileged", action="store_true", help="real game starts with privileged features (frames saved as teacher readouts for the public-information value head; actions still strip privileged features)")
+    r.add_argument("--item-mod", default="", help="play only questions with id %% m == r (m:r; prefix r with ! for not-equal)")
     r.add_argument("--tau", type=float, default=0.9); r.add_argument("--k", type=int, default=4); r.add_argument("--sims0", type=int, default=4)
     r.add_argument("--rounds", type=int, default=2); r.add_argument("--leaf", type=int, default=12); r.add_argument("--z", type=float, default=2.0)
     r.add_argument("--cap", type=int, default=3000)
     r.add_argument("--residual", default=""); r.add_argument("--residual-scale", type=float, default=1.0)
-    r.add_argument("--infer", default="", help="推理路径（sim_pimc.make_evaluator）：空为原路径；fp32 等为 InferEngine；unix:套接字 为共用推理进程"
-                   "（tools/pimc_infer.py serve 起，分片用 --device cpu）。搜索上用 fp32，见 reports/PIMC推理侧提速.md")
-    r.add_argument("--worlds", choices=["replay", "clone"], default="replay", help="世界怎么到根：reset + replay（默认）或局面复制（restore 槽位 0）")
-    r.add_argument("--async", dest="async_", action="store_true", help="一轮里不锁步：哪个世界的帧到了就和已到的一起过网络")
-    r.add_argument("--async-wait", type=float, default=0.0, help="--async 时第一个帧到了之后最多再等几毫秒凑批（默认 0：纯异步）")
-    r.add_argument("--auto-single", action="store_true", help="推演请求带 auto_single：单候选的决策由引擎走过，计步 1 + auto_steps")
-    r.add_argument("--keep-top", action="store_true", help="世界的 reseed 带 keep_top：已知的抽牌堆顶不洗")
-    r.add_argument("--warm", action="store_true", help="开始前让推演进程各跑一次（JIT 与第一次拍快照的一次性开销不算进搜索耗时）")
+    r.add_argument("--infer", default="", help="inference path (sim_pimc.make_evaluator): empty = original path; fp32 etc. = InferEngine; unix:SOCKET = shared inference process "
+                   "(start with tools/pimc_infer.py serve; shards use --device cpu). Use fp32 for search")
+    r.add_argument("--worlds", choices=["replay", "clone"], default="replay", help="how worlds reach the root: reset + replay (default) or state cloning (restore slot 0)")
+    r.add_argument("--async", dest="async_", action="store_true", help="no lockstep within a round: each world's frame goes through the network with whatever has arrived")
+    r.add_argument("--async-wait", type=float, default=0.0, help="with --async, max ms to wait after the first frame to fill a batch (default 0: pure async)")
+    r.add_argument("--auto-single", action="store_true", help="rollout requests carry auto_single: the engine steps single-candidate decisions; steps count as 1 + auto_steps")
+    r.add_argument("--keep-top", action="store_true", help="world reseeds carry keep_top: the known top of the draw pile is not shuffled")
+    r.add_argument("--warm", action="store_true", help="warm up each rollout process first (JIT and first-snapshot one-off costs excluded from search timings)")
     a = ap.parse_args()
     {"build": build, "run": run}[a.cmd](a)
 

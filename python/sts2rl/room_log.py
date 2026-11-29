@@ -1,13 +1,13 @@
-"""房间结果记录（2026-10-27 起，决策记录 146）：给“房间结果模型”（监督学习，预测一场战斗掉多少血、会不会死，辅助选路搜索）攒数据。
+"""Room outcome logging (since 2026-10-27, decision record 146): collects data for a "room outcome model" (supervised; predicts HP lost and death per fight, to aid route search).
 
-采集进程按 cfg.room_log 的比例抽样，记两类战斗，每场一行 JSON：
-- run：整局里真打的每场战斗（普通、精英、Boss）。开打前最近一次选路线时的玩家快照、遭遇、房间类型、幕、层，
-  开打与结束时的血量、最大生命、手上药水瓶数，输赢；
-- practice：战斗课程里用整局真实快照重打的战斗（Boss 名额、各幕普通战与精英战、中途快照），同样的字段，另记课程名额（slot）
-  与这场用了几瓶药水。随机构筑、估计牌组的战斗没有真实快照，不记。
-快照是游戏的 SerializablePlayer（牌组、遗物、药水、血量、金币等，约 3.6 KB），原样存，模型的输入以后再定。
+Actors sample at rate cfg.room_log and log two kinds of fights, one JSON line each:
+- run: every real fight in a full run (normal, elite, Boss). Player snapshot from the latest route choice before the fight, encounter, room type, act, floor,
+  HP, max HP and potion count at start and end, win/loss;
+- practice: curriculum fights replayed from real run snapshots (Boss slots, normal and elite fights per act, mid-run snapshots), same fields plus the curriculum slot
+  and potions used. Fights from random builds or estimated decks have no real snapshot and are not logged.
+The snapshot is the game's SerializablePlayer (deck, relics, potions, HP, gold, etc., ~3.6 KB), stored as-is; the model's inputs are decided later.
 
-文件：run_dir/room_log/r<采集进程>_<年月日时>.jsonl.gz，每小时换一个文件，约 30 秒落一次盘；进程退出时没落盘的几十行丢了也无妨。
+Files: run_dir/room_log/r<actor>_<YYYYMMDDHH>.jsonl.gz, a new file each hour, flushed about every 30 s; losing a few dozen unflushed lines on exit is fine.
 """
 from __future__ import annotations
 
@@ -41,6 +41,6 @@ class RoomLog:
             self.n += 1
             if time.time() - self.last_flush > 30:
                 self.f.flush(); self.last_flush = time.time()
-        except Exception as e:      # 记不下来不影响采集
+        except Exception as e:      # logging failures do not affect collection
             print(f"Actor {self.rank}: could not write room result: {e}", flush=True)
             self.rate = 0.0

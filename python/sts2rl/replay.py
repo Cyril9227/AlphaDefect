@@ -1,20 +1,20 @@
-"""对局回放的记录：把一个决策点的观测压成人能看懂的紧凑记录（JSON 可序列化，名字用词表 ID，由本机的播放器换成游戏里的中文名）。
+"""Game replay records: compress a decision point's observation into a compact human-readable record (JSON-serializable; names are vocab IDs that the local player maps to in-game names).
 
-每步一条：
-  d 决策类型，a 选了第几个候选，pr 概率最高的几个候选 [[下标, 概率], ...]
-  g [幕, 层数, 生命, 最大生命, 金币, 能量, 能量上限, 回合, 是否战斗中, 房间类型]
-  pl 玩家 {hp, m, b, p:[[能力, 层数], ...]}，en 敌人 [{n, s, hp, m, b, al, p, mv:[[招式, 第几步, 概率, 单次伤害, 次数], ...]}, ...]
-  orb [[球, 被动, 激发], ...]，球位数 os
-  hand [[卡, 升级, 费用（X 费为 −1）, 能打出, 伤害, 格挡], ...]，draw 抽牌堆张数，disc / exh 弃牌堆、消耗堆 [[卡, 升级], ...]
-  rel [[遗物, 计数], ...]，pot [[药水, 栏位], ...]，deck [[卡, 升级], ...]（只在战斗外）
-  map [[行, 列, 类型, 已到过, 当前, 可达, 子节点列...], ...]（只在选路线时）
-  sel 选牌说明 [用途下标, 最少, 最多, 已选, 发起者]，sp 水晶球已揭开的格子数与剩余次数
-  c 候选 [[动作类型, A, B, 键, f0, f1, f2], ...]，A / B 为对象描述 [记录类型, 编号, 区域, 升级或数值]，没有为 null
-  版本 13 起补记（只供复盘，不进训练）：pl / en 的 pv 与 p 对齐的能力界面数值，et 回合结束预演（玩家 [冰霜格挡, 预计掉血, 自伤, 额外格挡,
-  随机目标都没打到攻击者时的预计掉血, 靠随机目标才打得死的敌人数]，敌人 [被动伤害, 剩余生命加格挡, 本回合最多还能打多少, 能否杀掉]），
-  orbx [球位已满, 被挤出的球的激发值, 循环给的格挡, 循环给的其他数值]，drawl 抽牌堆明细 [[卡, 升级], ...]（按 ID 排序，不是真实顺序），
-  cx 带附魔或苦痛的牌 [[区域, 卡, 升级, 附魔, 附魔层数, 苦痛, 苦痛层数], ...]，rt 路线摘要 [[节点类型, 到 Boss 还剩几行, 到休息处, 到商店, 下个休息处前最少精英, 最少战斗], ...]
-  shop 商店货架 {g 金币, full 药水栏满, it [[类别 0 牌 1 遗物 2 药水 3 删牌, 编号, 价格, 有货, 买得起, 升级, 删牌已用], ...]}（只在商店，引擎附加信息）
+One record per step:
+  d decision type, a chosen candidate index, pr top candidates [[index, prob], ...]
+  g [act, floor, HP, max HP, gold, energy, max energy, turn, in combat, room type]
+  pl player {hp, m, b, p:[[power, stacks], ...]}, en enemies [{n, s, hp, m, b, al, p, mv:[[move, step, prob, damage per hit, hits], ...]}, ...]
+  orb [[orb, passive, evoke], ...], orb slots os
+  hand [[card, upgraded, cost (X cost = -1), playable, damage, block], ...], draw draw-pile size, disc / exh discard and exhaust piles [[card, upgraded], ...]
+  rel [[relic, counter], ...], pot [[potion, slot], ...], deck [[card, upgraded], ...] (out of combat only)
+  map [[row, col, type, visited, current, reachable, child cols...], ...] (route choice only)
+  sel card-select prompt [purpose index, min, max, selected, source], sp Crystal Sphere revealed cells and remaining uses
+  c candidates [[action type, A, B, key, f0, f1, f2], ...]; A / B are object descriptions [record type, id, zone, upgrade or value], null if absent
+  Added from format 13 (review only, not used in training): pv on pl / en, power display values aligned with p; et end-of-turn preview (player [frost block, expected HP loss, self-damage, extra block,
+  expected HP loss if random targets miss the attacker, enemies killable only via random targets], enemy [passive damage, HP plus block left, max further damage this turn, killable]),
+  orbx [orb slots full, evoke value of the pushed-out orb, block from loop, other loop value], drawl draw pile contents [[card, upgraded], ...] (sorted by ID, not the real order),
+  cx cards with enchantment or affliction [[zone, card, upgraded, enchantment, enchant stacks, affliction, affliction stacks], ...], rt route summary [[node type, rows to Boss, to rest site, to shop, min elites before next rest, min fights], ...]
+  shop shop shelf {g gold, full potion slots full, it [[kind 0 card 1 relic 2 potion 3 removal, id, price, in stock, affordable, upgraded, removals used], ...]} (shop only, engine extra info)
 """
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ def _i(x) -> int:
 
 
 def _obj(o, j: int):
-    """记录 j 的简短描述：[类型, 编号, 区域, 升级次数（卡牌）/ 数值（选项）/ 行列（地图节点）]。"""
+    """Short description of record j: [type, id, zone, upgrade count (card) / value (option) / row-col (map node)]."""
     if j < 0:
         return None
     k, vid, z = (int(v) for v in o.tok_ints[j, :3])
@@ -39,7 +39,7 @@ def _obj(o, j: int):
     if k == TokenKind.CARD:
         extra = _i(f[3])
     elif k == TokenKind.OPTION:
-        extra = [_i(f[0]), int(o.tok_ints[j, 4])]     # 数值、附带的遗物（Neow 等古神的遗物选项靠它认出是哪件）
+        extra = [_i(f[0]), int(o.tok_ints[j, 4])]     # value, attached relic (identifies which relic an Ancient's (e.g. Neow's) option offers)
     elif k == TokenKind.MAP_NODE:
         extra = [_i(f[0]), _i(f[1])]
     elif k == TokenKind.CREATURE:
@@ -52,7 +52,7 @@ _VOCAB: dict | None = None
 
 
 def _vocab_index() -> dict:
-    """词表键 → 编号（商店货架的商品由引擎按键给出，回放里统一存编号）。"""
+    """Vocab key -> id (shop items come from the engine by key; replays store ids)."""
     global _VOCAB
     if _VOCAB is None:
         from .catalog import Catalog
@@ -104,7 +104,7 @@ def describe(o, action: int, probs: np.ndarray) -> dict:
         top = cards & (zone >= Zone.DRAW_TOP1) & (zone <= Zone.DRAW_TOP3)
         r["draw"] = int((cards & (zone == Zone.DRAW)).sum() + top.sum())
         r["drawl"] = [[int(vid[j]), _i(tf[j, 3])] for j in np.flatnonzero(cards & (zone == Zone.DRAW))]
-        # 观测格式 20（储君）：星、手牌星费（没有星费为 −1，星 X 费为 −2），玩家知道位置的抽牌堆顶部（从顶部起，[卡, 升级]）；没有时不记
+        # Observation format 20 (Regent): stars, hand star costs (-1 if none, -2 for star-X), draw-pile top cards known to the player (from the top, [card, upgraded]); omitted if absent
         if int(o.header[0]) >= 20:
             r["star"] = _i(g[8])
             r["hstar"] = [-2 if tf[j, 1] == 2 else _i(tf[j, 2]) for j in np.flatnonzero(cards & (zone == Zone.HAND))]
@@ -125,8 +125,8 @@ def describe(o, action: int, probs: np.ndarray) -> dict:
     if len(rt):
         r["rt"] = [[int(vid[j]), _i(tf[j, 0]), _i(tf[j, 16]), _i(tf[j, 17]), _i(tf[j, 18]), _i(tf[j, 19])] for j in rt]
     r["rel"] = [[int(vid[j]), _i(tf[j, 0]) if tf[j, 1] else -1] for j in np.flatnonzero((kind == TokenKind.RELIC) & (zone == Zone.ALLY))]
-    # 补全（第十一份外部评审，决策记录 204）：rel、cx 保持原样（胜率模型读它们），另记遗物的全部特征（计数、蜡制、失效、激活、本场已触发、
-    # 融化顺序等，记录特征 0–7）与每张牌的全部附加记录（附魔失效、苦痛、费用有效期、重放、副本、疯狂科学等，每条带能力记录特征 0–6），可以完整复核观测
+    # Completion (eleventh external review, decision record 204): rel and cx stay as-is (the win-rate model reads them); also record all relic features (counter, wax, disabled, active, triggered this fight,
+    # melt order, etc., record features 0-7) and every attached record of each card (disabled enchantment, affliction, cost duration, replay, copies, Mad Science, etc., each with power-record features 0-6), so the observation can be fully audited
     r["relx"] = [[int(vid[j])] + [_i(x) for x in tf[j, :8]] for j in np.flatnonzero((kind == TokenKind.RELIC) & (zone == Zone.ALLY))]
     cxa = []
     for j in np.flatnonzero((kind == TokenKind.CARD) | (kind == TokenKind.SELECTED_CARD)):
@@ -144,10 +144,10 @@ def describe(o, action: int, probs: np.ndarray) -> dict:
         f = tf[sp[0]]
         purpose = next((k for k in range(7) if f[k]), -1)
         r["sel"] = [purpose, _i(f[7]), _i(f[8]), _i(f[9]), int(vid[sp[0]])]
-    cells = np.flatnonzero((kind == TokenKind.SPHERE_CELL) & (tf[:, 19] == 0))     # 版本 15 起另有还没露面的物品清单（19 为 1），不算揭开的格子
+    cells = np.flatnonzero((kind == TokenKind.SPHERE_CELL) & (tf[:, 19] == 0))     # since format 15 there is also a list of not-yet-revealed items (19 = 1); those are not revealed cells
     if len(cells):
         r["sp"] = [len(cells), _i(tf[cells[0], 15])]
-    # 商店：整个货架（引擎附加信息，含买不起、栏满不能买、已售出的），只供回放显示
+    # Shop: the whole shelf (engine extra info, including unaffordable, blocked by full slots, and sold out), for replay display only
     shop = (o.extra or {}).get("shop") if getattr(o, "extra", None) else None
     if shop:
         idx = _vocab_index()

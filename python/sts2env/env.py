@@ -1,4 +1,4 @@
-"""引擎进程的封装。每个进程只能跑一局（游戏逻辑是单例），并行靠多进程。"""
+"""Engine process wrapper. Each process runs one game at a time (game logic is a singleton); parallelism comes from multiple processes."""
 from __future__ import annotations
 
 import json
@@ -19,17 +19,17 @@ _local_dotnet = REPO / ".local" / "dotnet" / _dotnet_name
 DOTNET = Path(os.environ.get("STS2_DOTNET") or (
     _local_dotnet if _local_dotnet.is_file() else Path.home() / ".dotnet" / _dotnet_name
 ))
-# Rust 引擎（rust-engine/，`sts2-serve frames` 与 C# 的 serve 同协议）；租用机上放 musl 静态版，用 STS2_RUST_BIN 指定
+# Rust engine (rust-engine/, `sts2-serve frames` speaks the same protocol as the C# serve); on rented machines use the static musl build, set via STS2_RUST_BIN
 RUST_BIN = Path(os.environ.get("STS2_RUST_BIN", REPO / "rust-engine" / "target" / "release" / "sts2-serve"))
 ENGINES = ("csharp", "rust")
 
 
 class EngineError(RuntimeError):
-    """引擎报告的错误（请求非法或游戏逻辑异常）。进程仍可继续使用。"""
+    """Error reported by the engine (invalid request or game-logic exception). The process remains usable."""
 
 
 def default_engine() -> str:
-    """没有显式指定时用哪个引擎：环境变量 STS2_ENGINE（csharp / rust），默认 C#。"""
+    """Engine to use when none is given: env var STS2_ENGINE (csharp / rust), default C#."""
     return os.environ.get("STS2_ENGINE", "csharp")
 
 
@@ -38,7 +38,7 @@ class _Process:
         if engine not in ENGINES:
             raise ValueError(f"Unknown engine {engine}; available engines: {ENGINES}")
         if engine == "rust":
-            # Rust 引擎不支持候选文字（labels）、中途开局（act_start）与路线摘要（route_summary），见 frames.rs
+            # The Rust engine does not support candidate labels, mid-run starts (act_start) or route summaries (route_summary); see frames.rs
             cmd, env = [str(RUST_BIN), "frames"], None
         else:
             cmd = [str(DOTNET), str(dll), "serve"]
@@ -79,11 +79,11 @@ class _Process:
 
 
 class Sts2Env:
-    """单个引擎进程。
+    """One engine process.
 
-    reset_run(character, ascension, seed)：整局模式，从 Neow 开始。
-    reset_combat(spec)：战斗模式，按 CombatSpec 直接开一场战斗，战斗结束即 done。
-    step(action)：action 为候选下标（0 .. obs.num_actions-1）。
+    reset_run(character, ascension, seed): full-run mode, starting from Neow.
+    reset_combat(spec): combat mode, starts a single fight from a CombatSpec; done when the fight ends.
+    step(action): action is a candidate index (0 .. obs.num_actions-1).
     """
 
     def __init__(self, dll: Path = DEFAULT_DLL, labels: bool = False, log: Any = subprocess.DEVNULL, engine: str | None = None):
@@ -109,25 +109,25 @@ class Sts2Env:
         return self._proc.recv().decode("utf-8").split("\n")
 
     def player(self) -> dict:
-        """当前玩家快照（{"snapshot": JSON 文本, "act", "floor"}），牌组前瞻用；不走一步。"""
+        """Current player snapshot ({"snapshot": JSON text, "act", "floor"}), used for deck lookahead; does not step."""
         self._proc.send({"op": "player"})
         return json.loads(self._proc.recv().decode("utf-8"))
 
-    # ---- 局面复制（C# 引擎，engine/Sts2Headless/Engine/Clone/；Rust 引擎不支持，会报 EngineError）。
-    # 训练时在线推演的用法：在决策点 snapshot(0)，每个推演 restore(0, reseed=s, first=a) 后自己走，推完 restore(0) 回到决策点接着走。
-    # 示例与自检见 tools/clone/env_fork_demo.py。
+    # ---- State cloning (C# engine, engine/Sts2Headless/Engine/Clone/; unsupported by the Rust engine, raises EngineError).
+    # Online rollouts during training: snapshot(0) at the decision point, restore(0, reseed=s, first=a) per rollout, then restore(0) to resume.
+    # Example and self-check: tools/clone/env_fork_demo.py.
 
     def snapshot(self, slot: int = 0) -> dict:
-        """把当前局面（上一个回复之后的样子）存进槽位 slot，返回 {"slot", "objects", "ms"}。同一槽位再存会覆盖。不走一步。"""
+        """Save the current state (as of the last reply) into slot; returns {"slot", "objects", "ms"}. Overwrites the slot. Does not step."""
         self._proc.send({"op": "snapshot", "slot": int(slot)})
         return json.loads(self._proc.recv().decode("utf-8"))
 
     def restore(self, slot: int = 0, reseed: int | None = None, first: int | None = None, replay: Sequence[int] | None = None,
                 **extra: Any) -> Obs:
-        """恢复到槽位 slot 的快照（快照本身不变，可反复恢复），返回恢复后的观测。之后依次：
-        replay（再重放这些动作）、reseed（换掉以后的全部随机数、重洗抽牌堆：只换玩家看不到的未来）、first（reseed 之后走这一步）。
-        引擎只在带 reseed 时才认 first；这里不带 reseed 而给了 first 时，改为恢复之后单独 step(first)，语义仍是“恢复后走这一步”。
-        extra 原样并进请求（可选开关：keep_top、auto_single、snapshot 等，见 engine/Sts2Headless/Server.cs 顶部）。"""
+        """Restore the snapshot in slot (the snapshot is unchanged and can be restored repeatedly); returns the restored observation. Then, in order:
+        replay (replay these actions), reseed (replace all future randomness and reshuffle the draw pile: changes only the hidden future), first (take this step after reseed).
+        The engine honours first only with reseed; if first is given without reseed, we step(first) separately after restoring, with the same meaning.
+        extra is merged into the request as-is (optional switches: keep_top, auto_single, snapshot, etc.; see the top of engine/Sts2Headless/Server.cs)."""
         req: dict = {"op": "restore", "slot": int(slot), **extra}
         if replay:
             req["replay"] = [int(x) for x in replay]
@@ -142,7 +142,7 @@ class Sts2Env:
         return o
 
     def drop(self, slot: int | None = None) -> dict:
-        """丢掉槽位 slot 的快照（None 为全部），释放内存。返回 {"dropped", "slots"}。"""
+        """Drop the snapshot in slot (None for all) to free memory. Returns {"dropped", "slots"}."""
         self._proc.send({"op": "drop"} if slot is None else {"op": "drop", "slot": int(slot)})
         return json.loads(self._proc.recv().decode("utf-8"))
 
@@ -154,7 +154,7 @@ class Sts2Env:
 
 
 class VecEnv:
-    """N 个引擎进程。请求先全部发出、再依次读取，各进程并行计算。"""
+    """N engine processes. Requests are all sent first, then read in turn, so processes compute in parallel."""
 
     def __init__(self, n: int, dll: Path = DEFAULT_DLL, labels: bool = False, log: Any = subprocess.DEVNULL,
                  engine: str | None = None):
@@ -165,7 +165,7 @@ class VecEnv:
         # Windows selectors only support sockets, so read the engine pipes on worker threads.
         self._executor = ThreadPoolExecutor(max_workers=n) if os.name == "nt" else None
         self._reads: dict[int, Future[bytes]] = {}
-        self._failed: dict[int, EngineError] = {}      # 请求发不出去（进程已退出）的，下一次 recv_ready 当作引擎报错返回
+        self._failed: dict[int, EngineError] = {}      # requests that could not be sent (process exited); returned as engine errors by the next recv_ready
 
     def __len__(self) -> int:
         return len(self.envs)
@@ -177,11 +177,11 @@ class VecEnv:
         return [parse(e._proc.recv()) if r is not None else None for e, r in zip(self.envs, reqs)]
 
     def reset(self, reqs: Sequence[dict]) -> list[Obs]:
-        """reqs[i] 为 {"mode": "run", "character": ..., ...} 或 {"mode": "combat", "spec": {...}}。"""
+        """reqs[i] is {"mode": "run", "character": ..., ...} or {"mode": "combat", "spec": {...}}."""
         return self._all([dict(r, op="reset", labels=self.envs[i].labels) for i, r in enumerate(reqs)])
 
     def reset_some(self, reqs: dict[int, dict]) -> dict[int, Obs]:
-        """只重置部分进程：reqs 为 {进程下标: 请求}。"""
+        """Reset only some processes: reqs is {process index: request}."""
         full: list[dict | None] = [None] * len(self.envs)
         for i, r in reqs.items():
             full[i] = dict(r, op="reset", labels=self.envs[i].labels)
@@ -189,13 +189,13 @@ class VecEnv:
         return {i: out[i] for i in reqs}
 
     def step(self, actions: Sequence[int | None]) -> list[Obs | None]:
-        """actions[i] 为 None 的进程本轮不动。"""
+        """Processes whose actions[i] is None do not move this round."""
         return self._all([None if a is None else {"op": "step", "action": int(a)} for a in actions])
 
-    # ---- 异步接口：各进程各自推进，谁先算完先处理谁，避免同步步进时等最慢的进程
+    # ---- Async interface: each process advances independently and is handled as soon as it finishes, instead of waiting for the slowest
 
     def send(self, i: int, req: dict) -> None:
-        """向第 i 个进程发请求（{"op": "step", "action": a} 或 reset 请求），不等待结果。"""
+        """Send a request to process i ({"op": "step", "action": a} or a reset request) without waiting for the result."""
         if req.get("op") == "reset":
             req = dict(req, labels=self.envs[i].labels)
         try:
@@ -203,21 +203,21 @@ class VecEnv:
             if self._executor is not None:
                 self._reads[i] = self._executor.submit(self.envs[i]._proc.recv)
         except OSError as e:
-            # 引擎进程在两次请求之间退出了（被外面结束等）：写管道报 BrokenPipeError。原来异常一路抛出、整轮评测作废；
-            # 现在换一个新进程，这一局在下一次 recv_ready 里按引擎报错返回（调用方结束这一局、照常开下一局）
+            # The engine process exited between requests (e.g. killed externally): writing the pipe raises BrokenPipeError.
+            # Replace it with a new process and return this game as an engine error from the next recv_ready, so the caller just starts a new game.
             if self._sel is not None:
                 self._respawn(i)
             else:
                 self.envs[i] = Sts2Env(*self._args)
-            self._failed[i] = EngineError(f"引擎进程已退出，请求发不出去（{type(e).__name__}）")
+            self._failed[i] = EngineError(f"engine process exited, request could not be sent ({type(e).__name__})")
         self._pending.add(i)
 
     def send_step(self, i: int, action: int) -> None:
         self.send(i, {"op": "step", "action": int(action)})
 
     def recv_ready(self, timeout: float | None = None) -> list[tuple[int, Obs | EngineError]]:
-        """等到至少一个进程有结果，返回所有已就绪的 (进程下标, 观测)。
-        引擎报错时观测换成 EngineError（调用方结束这一局、重新开局即可）；进程已退出的先换一个新进程。"""
+        """Wait until at least one process has a result; return all ready (process index, observation) pairs.
+        On engine errors the observation is an EngineError (caller ends the game and starts a new one); exited processes are replaced first."""
         if not self._pending:
             return []
         if self._failed:

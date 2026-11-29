@@ -1,8 +1,8 @@
-"""配对复测（2026-10-28，决策记录 168）：几个冻结检查点在同一批种子上各打一遍（tools/ability_test.py --seed-prefix），只比所有模型都打完的种子。
-每个模型：通关率（Wilson 95% 区间）、平均层数、进第三幕 Boss、打过第三幕第一个 Boss、进第二个 Boss 后通关的条件胜率；
-两两配对：只有一方通关的局数与精确二项检验（McNemar）p 值，层数差的均值与 95% 区间。
+"""Paired re-test: several frozen checkpoints each play the same seeds (tools/ability_test.py --seed-prefix); only seeds every model finished are compared.
+Per model: win rate (Wilson 95% interval), mean floor, reached act 3 boss, beat the first act 3 boss, and win rate conditional on reaching the second boss.
+Pairwise: games only one side won, with an exact binomial (McNemar) p-value; mean floor difference with a 95% interval.
 
-    python3 tools/ability_compare.py 目录1 目录2 ... [--asc 10] [--json 输出.json]
+    python3 tools/ability_compare.py DIR1 DIR2 ... [--asc 10] [--json OUT.json]
 """
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ def wilson(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
 
 
 def binom_p(a: int, b: int) -> float:
-    """只有一方通关的局数 a、b：双侧精确二项检验（p=0.5）。"""
+    """Games only one side won (a, b): two-sided exact binomial test (p=0.5)."""
     n = a + b
     if n == 0:
         return 1.0

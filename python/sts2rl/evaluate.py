@@ -1,4 +1,4 @@
-"""固定评测集：按固定种子生成一组战斗，用策略（贪心或采样）或随机策略打完，统计胜率与掉血。
+"""Fixed evaluation set: generate fights from fixed seeds, play them with the policy (greedy or sampled) or a random policy, and report win rate and HP loss.
 
   python -I evaluate_defect.py --checkpoint runs/x/latest.pt --n 400 --progress 0.0
   python -I evaluate_defect.py --random --n 400
@@ -61,7 +61,7 @@ def evaluate(net: PolicyValueNet | None, n: int, progress: float, envs: int = 8,
            "hp_delta": float(np.mean([r["hp_delta"] for r in results])), "stuck": int(sum(r["stuck"] for r in results))}
     by = defaultdict(list)
     for r in results:
-        by[f"幕{r['act'] + 1}-{r['enc']}"].append(r["win"])
+        by[f"act{r['act'] + 1}-{r['enc']}"].append(r["win"])
     out["by_encounter"] = {k: f"{np.mean(v):.2f}（{len(v)}）" for k, v in sorted(by.items())}
     return out
 
@@ -70,7 +70,7 @@ def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("--checkpoint"); p.add_argument("--random", action="store_true")
     p.add_argument("--n", type=int, default=400); p.add_argument("--progress", type=float, default=0.0)
-    p.add_argument("--envs", type=int, default=8); p.add_argument("--sample", action="store_true", help="按策略分布采样（默认贪心）")
+    p.add_argument("--envs", type=int, default=8); p.add_argument("--sample", action="store_true", help="sample from the policy distribution (default greedy)")
     a = p.parse_args(argv)
     net = None
     if not a.random:

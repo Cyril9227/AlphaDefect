@@ -1,17 +1,17 @@
-"""Muon 优化器（储君决策记录第 25 条，2026-11-09）：二维权重的更新取动量的正交化。
+"""Muon optimizer (Regent decision record 25, 2026-11-09): 2D weight updates use the orthogonalized momentum.
 
-Jordan 等 2024（modded-nanogpt）：动量 → Newton–Schulz 五次迭代近似 U·Vᵀ（把更新的奇异值都推到 1 附近）→ 更新。
-Liu 等 2025（Moonlight，“Muon is Scalable for LLM Training”）：再乘 0.2·√max(行, 列)，每步更新的均方根约为 0.2 × 学习率，与 AdamW 同一量纲。
-动量用插值式 buf ← μ·buf + (1 − μ)·g，与 Adam 的一阶矩 exp_avg 是同一个量，从 Adam 切过来时直接接着它（见 init_from_adam）。
+Jordan et al. 2024 (modded-nanogpt): momentum -> five Newton-Schulz iterations approximating U·Vᵀ (pushes the update's singular values near 1) -> update.
+Liu et al. 2025 (Moonlight, "Muon is Scalable for LLM Training"): also scale by 0.2·√max(rows, cols), so per-step update RMS is about 0.2 x lr, on the same scale as AdamW.
+Momentum is interpolated, buf <- μ·buf + (1 − μ)·g, the same quantity as Adam's first moment exp_avg, so switching from Adam continues from it (see init_from_adam).
 
-免调度平均（sf=True，2026-11-15，愚者决策记录第 16 条；用户：“muon 也改为平均”）：照 schedulefree.AdamScheduleFree 的办法，参数里存 y（算梯度的点），
-z 用 Muon 的正交化方向按固定学习率走，平均点 x = (y − (1−β)·z)/β 只在导出时算；每步 y ← (1−c)·y + c·z，y ← y + lr·(β·(1−c) − 1)·d，z ← z − lr·d，
-d 为正交化后的方向（已乘 rms·√max(行, 列)），c = lr_max^power·k^r / Σ。Muon 自己的动量照留（正交化作用在动量上），与免调度的插值叠在一起，
-没有现成的理论或先例，靠试验看。
+Schedule-free averaging (sf=True, 2026-11-15, Fool decision record 16): as in schedulefree.AdamScheduleFree, the parameters hold y (the gradient point),
+z follows Muon's orthogonalized direction at a fixed lr, and the average x = (y − (1−β)·z)/β is computed only on export; each step y <- (1−c)·y + c·z, y <- y + lr·(β·(1−c) − 1)·d, z <- z − lr·d,
+where d is the orthogonalized direction (already scaled by rms·√max(rows, cols)) and c = lr_max^power·k^r / Σ. Muon's own momentum is kept (orthogonalization acts on it) and stacked with the schedule-free interpolation;
+there is no existing theory or precedent for this combination, so it is validated empirically.
 
-只管隐藏层的二维权重（select）：编码器的注意力（in_proj_weight 按 Q、K、V 三块各自正交化）与前馈、各头的隐藏层、中间投影。
-嵌入、输入维很小的特征投影、各头的输出层、偏置、LayerNorm 与门控标量仍由原来的 Adam 管：guarded_step 先走 Muon，
-再把这些参数的梯度清掉，融合 Adam 跳过没有梯度的参数（与只训价值一侧时同一机制）。Adam 里这些参数的旧状态原样留着。
+Handles only hidden 2D weights (select): encoder attention (in_proj_weight orthogonalized separately per Q, K, V block) and feed-forward, head hidden layers, intermediate projections.
+Embeddings, feature projections with tiny input dims, head output layers, biases, LayerNorm and gate scalars stay with the original Adam: guarded_step runs Muon first,
+then clears those parameters' grads so fused Adam skips parameters without grads (the same mechanism as value-only training). Their old Adam state is kept as-is.
 """
 from __future__ import annotations
 
@@ -22,9 +22,9 @@ from torch import nn
 
 
 def select(net: nn.Module, min_dim: int = 64) -> list[tuple[str, nn.Parameter, int]]:
-    """交给 Muon 的参数：[(名字, 参数, 按第 0 维切成几块)]。nn.Linear（含注意力的 out_proj）的权重，两维都不小于 min_dim，
-    且不是某个 nn.Sequential 头的最后一层（输出层）；注意力的 in_proj_weight 切成 3 块。
-    候选未来读数头（fh_ 开头，model.future_head）有自己的 Adam，不交给 Muon。"""
+    """Parameters handed to Muon: [(name, param, number of chunks along dim 0)]. nn.Linear weights (incl. attention out_proj) with both dims >= min_dim
+    that are not the last layer (output layer) of an nn.Sequential head; attention in_proj_weight is split into 3 chunks.
+    The candidate future-readout head (fh_ prefix, model.future_head) has its own Adam and is not given to Muon."""
     last = set()
     for mn, m in net.named_modules():
         if isinstance(m, nn.Sequential):
@@ -41,7 +41,7 @@ def select(net: nn.Module, min_dim: int = 64) -> list[tuple[str, nn.Parameter, i
 
 
 def orthogonalize(g: torch.Tensor, steps: int = 5, eps: float = 1e-7) -> torch.Tensor:
-    """[B, m, n] 逐个矩阵做 Newton–Schulz 迭代（Jordan 等 2024 的五次多项式系数，bfloat16），近似 U·Vᵀ。"""
+    """Newton-Schulz iteration per matrix on [B, m, n] (quintic coefficients from Jordan et al. 2024, bfloat16), approximating U·Vᵀ."""
     a, b, c = 3.4445, -4.7750, 2.0315
     x = g.bfloat16()
     tall = x.size(-2) > x.size(-1)
@@ -70,7 +70,7 @@ class Muon:
             self.by_shape[(p.shape[0] // k, p.shape[1])].append((n, p, k))
 
     def init_from_adam(self, opt: torch.optim.Optimizer) -> int:
-        """动量接着 Adam 的一阶矩（同为 μ = 0.9 左右的梯度滑动平均）；返回接上的个数，没有状态的从零开始。"""
+        """Continue momentum from Adam's first moment (both are gradient EMAs with μ around 0.9); returns how many were continued, others start from zero."""
         n_ok = 0
         for n, p, _ in self.items:
             st = opt.state.get(p) or {}
@@ -81,11 +81,11 @@ class Muon:
 
     @torch.no_grad()
     def step(self, ok: torch.Tensor) -> None:
-        """ok：显卡上的 0 维张量，1 为正常更新，0 为这一步跳过（梯度不是有限值）——动量与参数都不变，主机不用等显卡。
-        梯度为 None 的参数（只训价值一侧时）不动。"""
+        """ok: 0-dim tensor on GPU, 1 for a normal update, 0 to skip this step (non-finite grads) -- momentum and params unchanged, no host sync needed.
+        Parameters with grad None (value-only training) are left untouched."""
         mu = self.momentum
         okf = ok.float()
-        if self.sf:     # 免调度：这一步的学习率与平均系数（预热按步数线性升）
+        if self.sf:     # schedule-free: this step's lr and averaging coefficient (warmup is linear in steps)
             k = self.sf_k
             lr = self.lr * ((k + 1) / self.sf_warmup if k < self.sf_warmup else 1.0)
             self.sf_lr_max = max(lr, self.sf_lr_max)
@@ -122,15 +122,15 @@ class Muon:
 
     @torch.no_grad()
     def x_of(self, name: str, p: torch.Tensor) -> torch.Tensor:
-        """免调度的平均点 x；没开免调度或还没走过一步时就是 p 本身。"""
+        """Schedule-free average x; just p itself if schedule-free is off or no step has been taken."""
         if not self.sf or not self.sf_k or name not in self.z:
             return p.detach()
         return ((p.detach().float() - (1.0 - self.sf_beta) * self.z[name]) / self.sf_beta).to(p.dtype)
 
     @torch.no_grad()
     def restart_average(self) -> int:
-        """从当前平均点重新开始免调度平均（config.sf_restart，愚者决策记录第 19 条），同 AdamScheduleFree.restart_average：
-        参数（y）与 z 都换成 x，累计权重清零、lr_max 重记；步数 sf_k 照留（不再预热），动量照留。没开免调度时什么都不做。返回处理的参数个数。"""
+        """Restart schedule-free averaging from the current average (config.sf_restart, Fool decision record 19), as AdamScheduleFree.restart_average:
+        params (y) and z become x, accumulated weight reset, lr_max re-recorded; step count sf_k kept (no new warmup), momentum kept. No-op without schedule-free. Returns the number of params processed."""
         if not self.sf:
             return 0
         n = 0
@@ -152,7 +152,7 @@ class Muon:
         return sd
 
     def load_state_dict(self, sd: dict) -> int:
-        """返回接上动量的个数；免调度时检查点里有 sf 就接着它（z 与平均的进度），没有就从当前参数起（构造时已设好）。"""
+        """Returns how many momenta were continued; with schedule-free, continues from sf state in the checkpoint (z and averaging progress) if present, otherwise starts from current params (set in the constructor)."""
         n_ok = 0
         for n, b in (sd.get("buf") or {}).items():
             if n in self.buf and self.buf[n].shape == b.shape:

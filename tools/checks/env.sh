@@ -1,4 +1,4 @@
-# 运行本地移植引擎的环境（与 ironclad/experiment.py run_games 相同：STS2_GAME_DIR、STS2_USER_DIR，dotnet 用仓库里的 .local/dotnet）
+# Environment for the local engine port (same as ironclad/experiment.py run_games: STS2_GAME_DIR, STS2_USER_DIR; dotnet from the repo's .local/dotnet)
 R="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 export DOTNET_ROOT="$R/.local/dotnet" DOTNET_CLI_TELEMETRY_OPTOUT=1
 export STS2_GAME_DIR="$R/.local/game-v0.111.1" STS2_USER_DIR="$R/.local/game-user"

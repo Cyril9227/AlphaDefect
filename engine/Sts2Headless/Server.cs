@@ -217,7 +217,8 @@ public static class Server
                         HeadlessRun.Mode = gmode switch
                         {
                             "standard" => MegaCrit.Sts2.Core.Runs.GameMode.Standard,
-                            "dread" => MegaCrit.Sts2.Core.Runs.GameMode.Dread,
+                            // 本地移植（v0.111.1）：游戏 v0.111 没有恐惧模式（GameMode.Dread 是 v0.113 内容）
+                            "dread" => throw new ArgumentException("game_mode dread 需要游戏 v0.113+，本引擎针对 v0.111.1"),
                             _ => throw new ArgumentException($"game_mode 只能是 standard 或 dread，收到 {gmode}"),
                         };
                         // 训练加血（HeadlessRun.BonusHp，铁甲战士决策记录第 24 条）："bonus_hp": N 时建局最大生命与当前生命各加 N；不带为 0

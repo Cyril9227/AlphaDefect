@@ -32,8 +32,10 @@ public static class HeadlessFixes
         // 正在使用的药水：开始时记下，效果结算完（返回的任务结束）清掉；药水发起的选牌（发现类药水等）用它当来源
         GameCompat.Patch(h, GameCompat.Method(typeof(MegaCrit.Sts2.Core.Models.PotionModel), nameof(MegaCrit.Sts2.Core.Models.PotionModel.OnUseWrapper), "用药水的前后"), "PotionModel.OnUseWrapper",
             prefix: Hook(nameof(PotionStart)), postfix: Hook(nameof(PotionWrap)));
-        // v0.111.0 时删牌成功后由界面标记删牌位已用（NMerchantCardRemoval → OnCardRemovalUsed），无头下补了一个后置补丁；
-        // v0.113.0 起 MerchantCardRemovalEntry.OnTryPurchaseInternal 成功后自己调用 SetUsed()（LordsParasol 进店自动删牌同样），补丁去掉
+        // 删牌成功后由界面标记删牌位已用（NMerchantCardRemoval → OnCardRemovalUsed）。LordsParasol 进店自动删牌也走这里，无头下界面为空，补上
+        // 本地移植（v0.111.1）：v0.113.0 起游戏自己 SetUsed、上游删了这个补丁；v0.111 仍需要，照 game-v0.111.0 引擎原样恢复
+        GameCompat.Patch(h, GameCompat.Method(typeof(MerchantCardRemovalEntry), "OnTryPurchase", "删牌后标记删牌位已用", new[] { typeof(MerchantInventory), typeof(bool), typeof(bool) }),
+            "MerchantCardRemovalEntry.OnTryPurchase", postfix: Hook(nameof(MarkRemovalUsed)));
         // Foul Potion 只能扔向商人：目标取自商店或假商人界面上的商人按钮，无头下界面为空，返回假按钮
         GameCompat.Patch(h, GameCompat.Method(typeof(FoulPotion), nameof(FoulPotion.GetFoulPotionMerchantTarget), "污秽药水在假商店里的目标"), "FoulPotion.GetFoulPotionMerchantTarget", prefix: Hook(nameof(FoulTarget)));
         // 扔向假商人：原版要求事件节点是 NFakeMerchant 才继续，节点之外的逻辑（开战、奖励）照原样执行
@@ -75,6 +77,15 @@ public static class HeadlessFixes
     {
         try { await t; }
         finally { if (AgentCardSelector.UsingPotion == p) AgentCardSelector.UsingPotion = null; }
+    }
+
+    static void MarkRemovalUsed(MerchantCardRemovalEntry __instance, ref Task<(bool, int)> __result) => __result = MarkUsed(__instance, __result);
+
+    static async Task<(bool, int)> MarkUsed(MerchantCardRemovalEntry e, Task<(bool, int)> t)
+    {
+        var r = await t;
+        if (r.Item1) e.SetUsed();
+        return r;
     }
 
     static Exception? ClearCancelable(Exception? __exception) { AgentCardSelector.NextCancelable = false; AgentCardSelector.NextInfo = null; return __exception; }

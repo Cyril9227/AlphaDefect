@@ -137,7 +137,7 @@ public sealed partial class Observation
         MegaCrit.Sts2.Core.Models.Characters.Silent => FormatSilent2,
         MegaCrit.Sts2.Core.Models.Characters.Ironclad => FormatAll,            // 2026-11-20 起 29（铁甲战士决策记录第 27 条；之前 28，再之前 22；旧格式 reset 带 "obs_format" 仍可要）
         MegaCrit.Sts2.Core.Models.Characters.Necrobinder => FormatIron2,       // 2026-11-17 起 28（亡灵契约师决策记录第 2 条；格式 22 的帧 reset 带 "obs_format": 22 仍可要）
-        MegaCrit.Sts2.Core.Models.Characters.Fool => FormatFool4,      // 2026-11-14 起 27（格式 24、25、26 的帧 reset 带 "obs_format" 仍可要）
+        // 本地移植（v0.111.1）：没有 Fool 角色（v0.113.0 才加），那一项删去
         _ => FormatVersion,
     };
 }

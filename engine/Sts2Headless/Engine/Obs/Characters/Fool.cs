@@ -2,7 +2,6 @@ using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Commands;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
-using MegaCrit.Sts2.Core.Entities.FoolArrows;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Models;
 
@@ -14,6 +13,10 @@ namespace Sts2Headless;
 //   重置为 3；目标死亡或逃跑时箭全部回来。没有可用的箭时射击牌照样打出、花能量，但攻击不执行（ArrowCmd.ShootArrowAtTarget）。
 // - 旋律：本回合打出过带哇 / 啾 / 叽（CardTag.Wah / Cho / Ki）标签的牌，没有专门字段，按战斗历史现算（MelodyCmd）。
 // - 悲伤：大量 Fool 牌往牌堆里塞悲伤（Sadness），苦恼（Anguish）按“本场你生成的悲伤张数”加伤（CardGeneratedEntry）。
+//
+// 本地移植（game-v0.111.1，游戏 v0.111.1）：v0.111 没有 Fool、箭矢、扎穿、旋律、悲伤这些内容（类型都不存在），它们在 v0.111.1 上不可能出现。
+// 这里保留各函数的签名，把只对这些内容起作用的分支换成内容不存在时 v0.113.1 引擎的结果（箭位为空、没有射击牌、本回合没打过旋律牌、各能力层数为 0），
+// 与 Fool 无关的部分（亡者之门的多次格挡、怨恨、拇指夹的段数、自动打出的牌、瞄准重放）照原样保留。
 public sealed partial class Observation
 {
     /// <summary>扎穿每拔出一支箭要打的段数（ImpaledPower 拔出后把 HitCounter 重置为 3）。</summary>
@@ -29,63 +32,23 @@ public sealed partial class Observation
     {
         try
         {
+            // 本地移植（v0.111.1）：没有箭位（PlayerCombatState.Arrows）、射箭记录、悲伤与旋律，1–12 恒为 0；记录照旧输出（同 v0.113.1 引擎对非 Fool 角色）
             Begin(); _f[0] = 4;
-            var pcs = me.PlayerCombatState!;
-            var arrows = pcs.Arrows;
-            _f[1] = arrows.Count;
-            _f[2] = arrows.Count(a => a.Status == ArrowStatus.Retrieved);
-            _f[3] = arrows.Count(a => a.Status == ArrowStatus.Away);
-            _f[4] = arrows.Count(a => a.Status == ArrowStatus.Destroyed);
-            foreach (var e in CombatManager.Instance.History.Entries)
-            {
-                switch (e)
-                {
-                    case MegaCrit.Sts2.Core.Combat.History.Entries.ArrowShotEntry shot when shot.Slot?.owner == me:
-                        _f[6]++;
-                        if (e.HappenedThisTurn(cs)) _f[5]++;
-                        break;
-                    case MegaCrit.Sts2.Core.Combat.History.Entries.CardGeneratedEntry gen when gen.Creator == me && gen.Card is MegaCrit.Sts2.Core.Models.Cards.Sadness:
-                        _f[12]++; break;
-                }
-            }
-            _f[7] = PlayedWah(me) ? 1 : 0;
-            _f[8] = PlayedCho(me) ? 1 : 0;
-            _f[9] = PlayedKi(me) ? 1 : 0;
-            _f[10] = MegaCrit.Sts2.Core.Commands.MelodyCmd.MelodiesThisTurn(me);
-            _f[11] = MegaCrit.Sts2.Core.Commands.MelodyCmd.MelodyCardsPlayedThisTurn(me);
+            _ = me.PlayerCombatState!.Hand;      // v0.113.1 这里取 pcs.Arrows：没有战斗状态时抛异常、不输出这条记录，口径照旧
             Emit(null, TokenKind.CombatStat, 0, Zone.Ally, playerTok, 0);
         }
         catch { }
     }
 
-    /// <summary>格式 24：扎穿的能力记录 12 扎着几支箭，13 全部拔出还要打几段有力攻击（当前这支还差 HitCounter 段，之后每支 3 段；扎着的箭先进先出）。</summary>
-    static (float arrows, float hitsToFree) ImpaledInfo(MegaCrit.Sts2.Core.Models.Powers.ImpaledPower imp)
-    {
-        try
-        {
-            int n = imp.Arrows.Count;
-            return (n, n > 0 ? imp.HitCounter + ImpaleHits * (n - 1) : 0);
-        }
-        catch { return (0, 0); }
-    }
+    // 本地移植（v0.111.1）：扎穿（ImpaledPower）与钉住（Nail）不存在，ImpaledInfo、NailHits 删去（调用处一并删去）。
 
-    /// <summary>射击牌（标签 Shoot）且打出的人现在没有可用的箭：攻击不会执行。</summary>
-    static bool ShootDisabled(CardModel c)
-    {
-        try { return c.Tags.Contains(CardTag.Shoot) && c.Owner?.PlayerCombatState is { } pcs && pcs.AvailableArrowCount == 0; }
-        catch { return false; }
-    }
-
-    /// <summary>钉住（Nail）的目标被箭扎穿着（ArrowCmd.CreatureIsImpaledByArrow，与 Nail.OnPlay 同一判断）。</summary>
-    static bool NailHits(Creature target)
-    {
-        try { return MegaCrit.Sts2.Core.Commands.ArrowCmd.CreatureIsImpaledByArrow(target); }
-        catch { return true; }
-    }
+    /// <summary>射击牌（标签 Shoot）且打出的人现在没有可用的箭：攻击不会执行。本地移植（v0.111.1）：没有 Shoot 标签，恒为 false。</summary>
+    static bool ShootDisabled(CardModel c) => false;
 
     // ------------------------------------------------------------------ 格式 25（Fool 第二版，游戏更新v0.113.0/观测独立核查.md）
 
-    static bool IsShoot(CardModel c) { try { return c.Tags.Contains(CardTag.Shoot); } catch { return false; } }
+    /// <summary>本地移植（v0.111.1）：没有 Shoot 标签（v0.113 的 Fool 内容），恒为 false。</summary>
+    static bool IsShoot(CardModel c) => false;
 
     /// <summary>出牌时对自己造成的 HpLoss（倒吊人等：CreatureCmd.Damage 自己，Unblockable | Unpowered | Move），经掉血钩子，截掉小数。同 Ironclad 的 SelfHpLoss。</summary>
     static float CardSelfHpLoss(Player me, CardModel card)
@@ -123,8 +86,7 @@ public sealed partial class Observation
         {
             return c switch
             {
-                MegaCrit.Sts2.Core.Models.Cards.ChoLimbs => 2,
-                MegaCrit.Sts2.Core.Models.Cards.ChoFirm => c.Owner is { } p && MegaCrit.Sts2.Core.Commands.ArrowCmd.PlayerHasAnyArrows(p) ? 2 : 1,
+                // 本地移植（v0.111.1）：啾 四肢、啾 坚定（Fool 的牌）不存在，两个分支删去
                 // 亡者之门（亡灵契约师）：本回合你施加过灾厄时多 Repeat（2）次（DeathsDoor.OnPlay，WasDoomAppliedThisTurn：本回合、施加者为你的 PowerReceivedEntry）
                 MegaCrit.Sts2.Core.Models.Cards.DeathsDoor when c.Owner?.Creature is { } oc && oc.CombatState is { } ocs
                     && CombatManager.Instance.History.Entries.OfType<MegaCrit.Sts2.Core.Combat.History.Entries.PowerReceivedEntry>()
@@ -139,17 +101,8 @@ public sealed partial class Observation
     /// 说笑、哀伤打击按 Cards，翻找、刻薄 1 张，活跃气氛按 "Sadness"；悲痛一击是最后一次打出后整张变成悲伤（按张算一次，调用处处理）。</summary>
     static int SadnessMade(CardModel c)
     {
-        try
-        {
-            return c switch
-            {
-                MegaCrit.Sts2.Core.Models.Cards.Jest or MegaCrit.Sts2.Core.Models.Cards.SorrowfulStrike => c.DynamicVars.Cards.IntValue,
-                MegaCrit.Sts2.Core.Models.Cards.Rummage or MegaCrit.Sts2.Core.Models.Cards.Vitriol => 1,
-                MegaCrit.Sts2.Core.Models.Cards.BrightenUp => c.DynamicVars["Sadness"].IntValue,
-                _ => 0,
-            };
-        }
-        catch { return 0; }
+        // 本地移植（v0.111.1）：说笑、哀伤打击、翻找、刻薄、活跃气氛（Fool 的牌）都不存在，恒为 0
+        return 0;
     }
 
     /// <summary>一段伤害只过伤害上限钩子（ModifyDamageHookType.Cap，散雨射击的溅射这样打），截掉小数。只读。</summary>
@@ -183,28 +136,17 @@ public sealed partial class Observation
         try
         {
             var cs = me.Creature.CombatState!;
-            var pcs = me.PlayerCombatState!;
+            _ = me.PlayerCombatState!.Hand;      // v0.113.1 这里取 pcs.AvailableArrowCount：没有战斗状态时抛异常、原样返回，口径照旧
             var foes = cs.Creatures.Where(c => !c.IsPlayer && c.Side != me.Creature.Side && c.IsAlive).ToList();
             var hittable = foes.Where(c => Hittable(cs).Contains(c)).ToList();
             var unpowered = MegaCrit.Sts2.Core.ValueProps.ValueProp.Unpowered;
             var move = MegaCrit.Sts2.Core.ValueProps.ValueProp.Move;
             int plays = PlayCount(card, tgt);
-            bool shoot = IsShoot(card);
-            int avail = pcs.AvailableArrowCount;
+            bool shoot = IsShoot(card);     // 本地移植（v0.111.1）：恒为 false
+            int avail = 0;                  // 本地移植（v0.111.1）：没有箭位（shoot 为 false 时不用）
 
             // 附带格挡（与伤害无关的几项）
-            bool wah = PlayedWah(me), cho = PlayedCho(me), ki = PlayedKi(me);
-            bool tWah = card.Tags.Contains(CardTag.Wah), tCho = card.Tags.Contains(CardTag.Cho), tKi = card.Tags.Contains(CardTag.Ki);
-            int songPath = tCho && !cho ? me.Creature.GetPowerAmount<MegaCrit.Sts2.Core.Models.Powers.SongPathPower>() : 0;
-            if (songPath > 0) block += AfterimageBlock(cs, me, songPath);
-            if (me.Creature.GetPower<MegaCrit.Sts2.Core.Models.Powers.LullabyPower>() is { } lul && !PowerUsed(lul) && (wah || tWah) && (cho || tCho) && (ki || tKi))
-                block += AfterimageBlock(cs, me, lul.Amount);
-            int well = me.Creature.GetPowerAmount<MegaCrit.Sts2.Core.Models.Powers.AllIsWellPower>();
-            if (well > 0)
-            {
-                int sad = card is MegaCrit.Sts2.Core.Models.Cards.MourningBlow ? 1 : SadnessMade(card) * plays;
-                if (sad > 0) block += sad * AfterimageBlock(cs, me, well);
-            }
+            // 本地移植（v0.111.1）：歌之道、摇篮曲、万事无忧（Fool 的能力）不存在，旋律标签也不存在，这三项附带格挡恒为 0，删去
 
             // 自己的伤害（逐敌人的界面预览）
             List<Creature>? hitList = tgt != null ? new List<Creature> { tgt } : card.TargetType switch
@@ -225,23 +167,12 @@ public sealed partial class Observation
             Preview(card, null);
             int shots = shoot ? Math.Min(plays, avail) : 0;
             if (shoot && per.Count > 0 && per.Values.All(v => v.hits == 0)) shots = 0;      // 重复射击 X 为 0：整张牌不执行，不射箭
-            int explo = me.Creature.GetPowerAmount<MegaCrit.Sts2.Core.Models.Powers.ExplosiveArrowsPower>();
-            int chord = tWah && !wah ? me.Creature.GetPowerAmount<MegaCrit.Sts2.Core.Models.Powers.ViolentChordPower>() : 0;
-            bool rain = card is MegaCrit.Sts2.Core.Models.Cards.RainShot && tgt != null;
-            bool timber = card is MegaCrit.Sts2.Core.Models.Cards.Timber && tgt != null;
-            bool judge = card is MegaCrit.Sts2.Core.Models.Cards.Judgement && tgt != null;
-            var twine = me.Relics.FirstOrDefault(r => r is MegaCrit.Sts2.Core.Models.Relics.Twine && !r.IsMelted && r.Status != MegaCrit.Sts2.Core.Entities.Relics.RelicStatus.Disabled);
-
-            if (judge)
-            {
-                // 审判：目标活着且当前生命 ≤ 阈值时直接把生命设为 0（Judgement.OnPlay，CreatureCmd.SetCurrentHp）
-                if (tgt!.IsAlive && tgt.CurrentHp <= card.DynamicVars["Threshold"].IntValue)
-                {
-                    c7 = 1; killed = new() { tgt };
-                    if (hpOut != null) hpOut[tgt] = tgt.CurrentHp;
-                }
-                return (c4, c5, c6, c7, killed, block);
-            }
+            // 本地移植（v0.111.1）：爆炸箭矢、暴力和弦（能力）、散雨射击、大树将倾、审判（牌）、合股线（遗物）都是 v0.113 的 Fool 内容，不存在：
+            // 层数为 0、判断为 false，审判的斩杀分支与合股线的拔箭格挡删去
+            int explo = 0;
+            int chord = 0;
+            bool rain = false;
+            bool timber = false;
 
             // 第五轮：这张牌自动打出的牌（啾 副歌、塔罗“愚者”“恶魔”、失落鲁特琴，见 AutoPlays），它们的伤害、格挡、能量与进手算进这一步
             var (apList, apHand, apGone) = AutoPlays(card, me);
@@ -322,14 +253,6 @@ public sealed partial class Observation
                 }
                 killed = dead.Count > 0 ? dead : null;
             }
-
-            // 合股线：这一步拔出几支你的箭（第五轮：改用 ArrowsOut，寂灭标过的第一支扎穿即摧毁、目标死了也不回来）
-            if (twine != null && tgt != null)
-            {
-                var (dh, dd, _) = ArrowsOut(card, tgt, me, tgtDead);
-                int d = dh + dd;
-                if (d > 0) block += d * AfterimageBlock(cs, me, (int)twine.DynamicVars.Block.BaseValue);
-            }
         }
         catch { }
         return (c4, c5, c6, c7, killed, block);
@@ -341,39 +264,9 @@ public sealed partial class Observation
     /// 这里只在最低费用的那组只有一张、或几张完全相同（同一张牌、同升级、同附魔）时才算是确定的；遇到真随机就停（后面的也不算）。
     /// 第五轮（F113）：相同改用 SameCard（附魔层数、苦痛也要一样）；剩下的次数不少于这一组的张数时整组都会打出（顺序随机，但打出哪些是确定的），也算进来。只读。
     /// </summary>
-    static List<CardModel> SimpletonPlays(PlayerCombatState pcs, int times)
-    {
-        var res = new List<CardModel>();
-        try
-        {
-            var left = pcs.Hand.Cards.ToList();
-            while (times > 0)
-            {
-                var g = left.Where(c => !Kw(c).Contains(CardKeyword.Unplayable))
-                    .GroupBy(c => !c.EnergyCost.CostsX ? c.EnergyCost.GetResolved() : 999999999).OrderBy(x => x.Key).FirstOrDefault();
-                if (g == null) break;
-                var first = g.First();
-                bool same = F113
-                    ? g.All(c => SameCard(c, first))
-                    : !g.Any(c => Vocab.Id(c) != Vocab.Id(first) || c.CurrentUpgradeLevel != first.CurrentUpgradeLevel || Vocab.Id(c.Enchantment) != Vocab.Id(first.Enchantment));
-                if (same) { res.Add(first); left.Remove(first); times--; continue; }
-                if (F113 && g.Count() <= times)
-                {
-                    foreach (var c in g.ToList()) { res.Add(c); left.Remove(c); }
-                    times -= g.Count();
-                    continue;
-                }
-                break;
-            }
-        }
-        catch { }
-        return res;
-    }
+    // 本地移植（v0.111.1）：傻瓜（SimpletonPower）不存在，SimpletonPlays 删去（调用处一并删去）。
 
-    /// <summary>v0.113.0 修正（F113）：玩家活着的瓦皮（我方宠物，挂着 WuppysLoyaltyPower：格挡之前替主人挨有力攻击，CreatureCmd.Damage 的 ModifyPreBlockDamageTarget）。</summary>
-    static Creature? WuppyOf(ICombatState cs, Player me)
-    {
-        try { return cs.Creatures.FirstOrDefault(c => !c.IsPlayer && c.IsAlive && c.PetOwner == me && c.HasPower<MegaCrit.Sts2.Core.Models.Powers.WuppysLoyaltyPower>()); }
-        catch { return null; }
-    }
+    /// <summary>v0.113.0 修正（F113）：玩家活着的瓦皮（我方宠物，挂着 WuppysLoyaltyPower：格挡之前替主人挨有力攻击，CreatureCmd.Damage 的 ModifyPreBlockDamageTarget）。
+    /// 本地移植（v0.111.1）：瓦皮与 WuppysLoyaltyPower 不存在，恒为 null。</summary>
+    static Creature? WuppyOf(ICombatState cs, Player me) => null;
 }

@@ -52,10 +52,17 @@ from pathlib import Path
 
 import numpy as np
 
-REPO = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO / "tools"))
+# LOCAL (game-v0.111.1/tools): the tools live one level deeper than upstream; REPO is the repository root (top-level python/),
+# TOOLS is game-v0.111.1/tools (sim_pimc.py). The engine DLL and dotnet come from STS2_DLL / STS2_DOTNET (see LOCAL_CHANGES.md).
+REPO = Path(__file__).resolve().parents[3]
+TOOLS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(TOOLS))
 sys.path.insert(0, str(REPO / "python"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+if os.environ.get("STS2_DOTNET"):
+    from sts2env import env as _env  # noqa: E402
+    _env.DOTNET = Path(os.environ["STS2_DOTNET"])
+DEFAULT_DLL = os.environ.get("STS2_DLL")
 
 EXTRA = {"loop_cut": True, "stall_turns": 20}       # 同评测（eval_stall_turns 20）
 MODE_COMBAT = 0
@@ -382,6 +389,8 @@ class Runner:
         queue = list(worlds)
         busy: dict[int, dict] = {}
         if self.a.async_ and self.sel is None:
+            if sys.platform == "win32":     # LOCAL: selectors cannot wait on pipes on Windows; --async is not ported (run_search never sets it)
+                raise SystemExit("--async is not supported on Windows")
             import selectors
             self.sel = selectors.DefaultSelector()
             for j, wk in enumerate(self.workers):
@@ -553,7 +562,7 @@ def main() -> None:
     b.add_argument("--key", default="boss3", choices=["boss1", "boss2", "boss3"]); b.add_argument("--seeds", default="", help="种子池文件：题号按池里的顺序")
     r = sub.add_parser("run")
     r.add_argument("--items", required=True); r.add_argument("--ckpt", required=True); r.add_argument("--out", required=True)
-    r.add_argument("--dll", default=str(REPO / "engine/Sts2Headless/bin/Release/net9.0/Sts2Headless.dll"))
+    r.add_argument("--dll", default=DEFAULT_DLL, required=DEFAULT_DLL is None)
     r.add_argument("--device", default="cuda"); r.add_argument("--ema", action="store_true")
     r.add_argument("--shard", default="0/1"); r.add_argument("--procs", type=int, default=8)
     r.add_argument("--no-search", action="store_true"); r.add_argument("--temp", type=float, default=0.0); r.add_argument("--policy-seed", type=int, default=0)

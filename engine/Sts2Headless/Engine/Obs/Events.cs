@@ -289,15 +289,8 @@ public sealed partial class Observation
         }
         catch { }
         // v0.113.0 修正（F113）：新事件里给遗物的选项没有用 WithRelic 挂上遗物（附加 ID 原来为 0）：诺奴佩普浴场的热浴给浴巾、私人绿洲给浴袍，落难瓦皮的两个救法给瓦皮
+        // 本地移植（v0.111.1）：这两个事件（诺奴佩普浴场、落难瓦皮）与浴巾、浴袍、瓦皮都是 v0.113 内容，不会出现，这一项删去
         int optRelic = Vocab.Id(ev.Relic);
-        if (F113 && ev.Relic == null)
-            optRelic = ev.TextKey switch
-            {
-                "THERMAE_NONUPEIPE.pages.INITIAL.options.THERMAL_BATHS" => Vocab.Id(ModelDb.Relic<MegaCrit.Sts2.Core.Models.Relics.BathTowel>()),
-                "THERMAE_NONUPEIPE.pages.INITIAL.options.PRIVATE_OASIS" => Vocab.Id(ModelDb.Relic<MegaCrit.Sts2.Core.Models.Relics.BathRobes>()),
-                "WUPPY_IN_TROUBLE.pages.INITIAL.options.HELP_IMMEDIATELY" or "WUPPY_IN_TROUBLE.pages.INITIAL.options.BE_CAUTIOUS" => Vocab.Id(ModelDb.Relic<MegaCrit.Sts2.Core.Models.Relics.Wuppy>()),
-                _ => optRelic,
-            };
         // v0.113.0 修正（F113）：几类选项的文本键本来就不在词表里（老问题，selfcheck 的冒烟走不到）：非涅奥古神的遗物选项（<古神>.pages.INITIAL.options.<遗物 ID>，
         // 遗物在附加 ID、数值在 2–7）、建筑师的对话与 PROCEED（胜负已定）、人偶房第二页（文本键是遗物的英文原名，遗物在候选 B）。照旧记为 <unk>，只是不再记进
         // 词表外计数（头部 14 原来每进一次第二幕就加 1，“应为 0”的检查因此失效）；词表里有的键（欧洛巴斯的 OPTION_POOL_3_LOCKED 等）照常
@@ -366,9 +359,7 @@ public sealed partial class Observation
                 {
                     if (r is MegaCrit.Sts2.Core.Models.Relics.BloodVial or MegaCrit.Sts2.Core.Models.Relics.FakeBloodVial) up += r.DynamicVars.Heal.IntValue;
                     else if (r is MegaCrit.Sts2.Core.Models.Relics.Pantograph && r.Status == MegaCrit.Sts2.Core.Entities.Relics.RelicStatus.Active) up += r.DynamicVars.Heal.IntValue;
-                    // v0.113.0 修正（F113）：浴巾每场第 1 回合回 Heal（同小血瓶，BathTowel）；浴袍在下一场是 Boss 时（状态激活）开打前回满（BathRobes）
-                    else if (F113 && r is MegaCrit.Sts2.Core.Models.Relics.BathTowel) up += r.DynamicVars.Heal.IntValue;
-                    else if (F113 && r is MegaCrit.Sts2.Core.Models.Relics.BathRobes && r.Status == MegaCrit.Sts2.Core.Entities.Relics.RelicStatus.Active) up += max;
+                    // v0.113.0 修正（F113）：浴巾、浴袍。本地移植（v0.111.1）：两件遗物不存在，删去
                 }
                 catch { }
             }
@@ -378,12 +369,7 @@ public sealed partial class Observation
         }
         else if (ro is SmithRestSiteOption)
             _f[2] = (float)me.Deck.UpgradableCardCount / Math.Max(1, me.Deck.Cards.Count);
-        // v0.113.0 修正（F113）：“进化”把异鸟宝宝换成小异鸟，牌组里的异鸟扑击全部变成异鸟猛击、保留升级（EvolveRestSiteOption、Byrdine）：2 扑击张数，3 其中升级过的
-        else if (F113 && ro is MegaCrit.Sts2.Core.Entities.RestSite.EvolveRestSiteOption)
-        { var sw = me.Deck.Cards.Where(c => c is MegaCrit.Sts2.Core.Models.Cards.ByrdSwoop).ToList(); _f[2] = sw.Count; _f[3] = sw.Count(c => c.IsUpgraded); }
-        // v0.113.0 修正（F113）：“恢复”把瓦皮回满（RestoreRestSiteOption）：2 缺的生命占它最大生命的比例，3 缺几点
-        else if (F113 && ro is MegaCrit.Sts2.Core.Entities.RestSite.RestoreRestSiteOption && me.Relics.OfType<MegaCrit.Sts2.Core.Models.Relics.Wuppy>().FirstOrDefault() is { } wr)
-        { int miss = Math.Max(0, wr.MaxHp - wr.CurrentHp); _f[2] = (float)miss / Math.Max(1, wr.MaxHp); _f[3] = miss; }
+        // v0.113.0 修正（F113）：休息处的“进化”（EvolveRestSiteOption）与“恢复”（RestoreRestSiteOption）。本地移植（v0.111.1）：两个选项都是 v0.113 内容，删去
         Emit(ro, TokenKind.Option, Vocab.Id(Vocab.Rest(ro.OptionId)), Zone.Offer, -1, 0);
     }
 

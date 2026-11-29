@@ -435,7 +435,7 @@ def main() -> None:
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
     r.add_argument("--items", required=True); r.add_argument("--ckpt", required=True); r.add_argument("--out", required=True)
-    r.add_argument("--dll", default=str(boss_pimc.REPO / "engine/Sts2Headless/bin/Release/net9.0/Sts2Headless.dll"))
+    r.add_argument("--dll", default=boss_pimc.DEFAULT_DLL, required=boss_pimc.DEFAULT_DLL is None)
     r.add_argument("--device", default="cuda"); r.add_argument("--ema", action="store_true"); r.add_argument("--infer", default="")
     r.add_argument("--shard", default="0/1"); r.add_argument("--procs", type=int, default=8)
     r.add_argument("--item-mod", default=""); r.add_argument("--limit", type=int, default=0); r.add_argument("--policy-seed", type=int, default=0)

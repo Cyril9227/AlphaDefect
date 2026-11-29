@@ -12,6 +12,6 @@ weights/teachers/
 
 # local IDE and large local outputs
 .idea/
-game-v0.111.1/checks/out/
-game-v0.111.1/search/out/
-game-v0.111.1/search/engine-bin/
+tools/checks/out/
+tools/search/out/
+tools/search/engine-bin/

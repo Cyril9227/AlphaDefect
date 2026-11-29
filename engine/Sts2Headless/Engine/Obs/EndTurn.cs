@@ -155,7 +155,8 @@ public sealed partial class Observation
             var pcs = me.PlayerCombatState!;
             var foes = cs.Creatures.Where(c => !c.IsPlayer && c.Side != me.Creature.Side && c.IsAlive).ToList();
             // v0.113.0 修正（F113）：傻瓜回合末自动打出的牌（确定的才算，见 SimpletonPlays；它们不再留在手里）；瓦皮在格挡之前替玩家挨有力攻击（见 WuppyOf）
-            var auto = F113 && me.Creature.GetPower<MegaCrit.Sts2.Core.Models.Powers.SimpletonPower>() is { } simp ? SimpletonPlays(pcs, simp.Amount) : new List<CardModel>();
+            // 本地移植（v0.111.1）：傻瓜（SimpletonPower，v0.113 内容）不存在，没有回合末自动打出的牌
+            var auto = new List<CardModel>();
             var wuppy = F113 ? WuppyOf(cs, me) : null;
             float wup0 = wuppy?.CurrentHp ?? 0, wupLast = 0;
             var hittable = foes.Where(c => IsHittableM(c)).ToList();
@@ -286,8 +287,7 @@ public sealed partial class Observation
                         case MegaCrit.Sts2.Core.Models.Relics.StoneCalendar when pcs.TurnNumber == (int)Var(r.DynamicVars, "DamageTurn"): All(Var(r.DynamicVars, "Damage")); break;
                         case MegaCrit.Sts2.Core.Models.Relics.TungstenRod: rod += Var(r.DynamicVars, "HpLossReduction"); break;
                         case MegaCrit.Sts2.Core.Models.Relics.ParryingShield: parry = Var(r.DynamicVars, "Block"); parryDmg = Var(r.DynamicVars, "Damage"); break;
-                        // v0.113.0 新遗物黑曜石钳子：回合结束前对随机一个可攻击的敌人造成“手牌张数 × 1”点无力伤害（ObsidianVice.BeforeSideTurnEnd），同闪电球按随机均摊
-                        case MegaCrit.Sts2.Core.Models.Relics.ObsidianVice when hand > 0: Spread(hand * Var(r.DynamicVars, "Damage")); break;
+                        // v0.113.0 新遗物黑曜石钳子（ObsidianVice）。本地移植（v0.111.1）：遗物不存在，删去
                     }
                 }
                 catch { }
@@ -354,7 +354,14 @@ public sealed partial class Observation
             // 佩尔之眼改成在 ShouldTakeExtraTurnEarly 里判断（原来的 pe.ShouldTakeExtraTurn 恒为 false），龙涎香的能力删了、换成通用的 ExtraTurnPower。
             // 是不是佩尔之眼直接看 source
             object? extraSrc = null;
-            try { extraTurn = MegaCrit.Sts2.Core.Hooks.Hook.ShouldTakeExtraTurn(cs, me, out var src); extraSrc = src; } catch { }
+            // 本地移植（v0.111.1）：v0.111 的 Hook.ShouldTakeExtraTurn 没有 out source，佩尔之眼仍在 ShouldTakeExtraTurn 里判断（同 game-v0.111.0 引擎）。
+            // 来源按 v0.113 的口径还原：佩尔之眼投了赞成票时来源就是它（v0.113 先问 Early，佩尔之眼在那里），否则是别的监听者（龙涎香的能力等）
+            try
+            {
+                extraTurn = MegaCrit.Sts2.Core.Hooks.Hook.ShouldTakeExtraTurn(cs, me);
+                if (extraTurn) extraSrc = me.Relics.FirstOrDefault(r => r is MegaCrit.Sts2.Core.Models.Relics.PaelsEye pe && pe.ShouldTakeExtraTurn(me)) ?? (object)cs;
+            }
+            catch { }
             if (noExtraTurn && extraSrc is MegaCrit.Sts2.Core.Models.Relics.PaelsEye) extraTurn = false;      // F113：打出一张牌之后佩尔之眼不再给额外回合
             if (!noExtraTurn) PaelsExtraTurn = F113 && extraTurn && extraSrc is MegaCrit.Sts2.Core.Models.Relics.PaelsEye;
             if (extraTurn && extraSrc is MegaCrit.Sts2.Core.Models.Relics.PaelsEye) handSeq.Clear();
@@ -407,7 +414,8 @@ public sealed partial class Observation
             // 手牌在现有能量下对每个敌人最多能打多少：0–1 背包（手牌最多十来张，能量很少，直接按能量做动态规划）
             int energy = Math.Max(0, pcs.Energy);
             // F113：异鸟猛击只施加能力、下个你的回合开始才打全体（GodByrdPower），卡面的伤害不是本回合的，不进背包
-            var playable = pcs.Hand.Cards.Where(c => { try { return CanPlayM(c) && !c.EnergyCost.CostsX && !(V20 && c.HasStarCostX) && !(F113 && c is MegaCrit.Sts2.Core.Models.Cards.GodByrd); } catch { return false; } }).ToList();
+            // 本地移植（v0.111.1）：异鸟猛击（GodByrd，v0.113 内容）不存在，那一项删去
+            var playable = pcs.Hand.Cards.Where(c => { try { return CanPlayM(c) && !c.EnergyCost.CostsX && !(V20 && c.HasStarCostX); } catch { return false; } }).ToList();
             // 格式 20：星费也是约束，按（能量，星）二维背包；星 X 费同能量 X 费不计。星数封顶 40，够用
             int stars = V20 ? Math.Clamp(pcs.Stars, 0, 40) : 0;
             var incoming = new List<(float v, int n)>(); var incomingWorst = new List<(float v, int n)>();
@@ -425,7 +433,7 @@ public sealed partial class Observation
             for (int i = 0; i < foes.Count; i++) foeIdx[foes[i]] = i;
             // v0.113.0 修正（F113）：射击牌每张占一支箭，最多用可用箭数张（背包多一维；拔回的箭不算，偏保守）。瞄准只加在下一次箭攻击上，箭通常只有一支，大多数情况下也就只算一次
             bool arrowDim = F113 && playable.Any(IsShoot);
-            int arrowsCap = arrowDim ? Math.Min(pcs.AvailableArrowCount, playable.Count(IsShoot)) : 0;
+            int arrowsCap = 0;      // 本地移植（v0.111.1）：没有射击牌与箭位，arrowDim 恒为假
             // v0.113.0 修正第四轮（F113）：每回合出牌张数上限：懒惰（SlothPower.ShouldPlay：本回合已打 DisplayAmount 张，满 Amount 张就不能再打；
             // 恐惧模式知识恶魔统治的二选一、标准模式知识恶魔 Boss 的诅咒）、天鹅绒颈圈（6 张，VelvetChoker.DisplayAmount 为本回合已打张数）、
             // 安可（EncorePower.ShouldPlay：挂上之后最多再打 PlaysRemaining = DisplayAmount 张）。背包多一维张数。
@@ -437,7 +445,7 @@ public sealed partial class Observation
                 foreach (var pw in me.Creature.Powers)
                 {
                     if (pw is MegaCrit.Sts2.Core.Models.Powers.SlothPower) kcap = Math.Min(kcap, Math.Max(0, pw.Amount - pw.DisplayAmount));
-                    else if (pw is MegaCrit.Sts2.Core.Models.Powers.EncorePower) kcap = Math.Min(kcap, Math.Max(0, pw.DisplayAmount));
+                    // 本地移植（v0.111.1）：安可（EncorePower，v0.113 内容）不存在，那一项删去
                 }
                 foreach (var r in me.Relics)
                     if (r is MegaCrit.Sts2.Core.Models.Relics.VelvetChoker && !r.IsMelted && r.Status != MegaCrit.Sts2.Core.Entities.Relics.RelicStatus.Disabled)
@@ -453,8 +461,7 @@ public sealed partial class Observation
             var kInfo = new Dictionary<CardModel, (int cost, int costNF, int free, int sc, int recall)>(ReferenceEqualityComparer.Instance);
             if (F113)
             {
-                kvN = Math.Clamp(me.Creature.GetPowerAmount<MegaCrit.Sts2.Core.Models.Powers.KiVersePower>(), 0, 3);
-                aimOn = me.Creature.HasPower<MegaCrit.Sts2.Core.Models.Powers.AimPower>() || me.Creature.HasPower<MegaCrit.Sts2.Core.Models.Powers.QuietusPower>();
+                // 本地移植（v0.111.1）：叽 诗句、瞄准、寂灭（v0.113 的 Fool 能力）不存在，kvN 为 0、aimOn 为假
                 foreach (var card in playable)
                 {
                     try
@@ -462,8 +469,7 @@ public sealed partial class Observation
                         int cost = Math.Max(0, CostAll(card));
                         int nf = CostNoFree(card), fl = nf > cost ? FreeLayersFor(me, card) : 0;
                         int sc = V20 ? Math.Max(0, StarCost(card)) : 0;
-                        int rc = card is MegaCrit.Sts2.Core.Models.Cards.Recall or MegaCrit.Sts2.Core.Models.Cards.Wrest or MegaCrit.Sts2.Core.Models.Cards.Uproot
-                            ? foes.Select(x => x.GetPowerInstances<MegaCrit.Sts2.Core.Models.Powers.ImpaledPower>().Where(p => p.Applier == me.Creature).Sum(p => p.Arrows.Count)).DefaultIfEmpty(0).Max() : 0;
+                        int rc = 0;     // 本地移植（v0.111.1）：召回、拧下、连根拔起与扎穿都不存在
                         kInfo[card] = (cost, fl > 0 ? nf : cost, fl, sc, rc);
                         freeMax = Math.Max(freeMax, fl);
                     }
@@ -531,7 +537,7 @@ public sealed partial class Observation
                 }
                 if (kSpecial)
                 {
-                    float kb = KnapForFoe(f, playable, kInfo, me, energy, stars, arrowDim, kRecall, pcs.AvailableArrowCount, freeMax, kvN, aimOn, kcap, chains);
+                    float kb = KnapForFoe(f, playable, kInfo, me, energy, stars, arrowDim, kRecall, 0 /* 本地移植：可用箭数恒为 0 */, freeMax, kvN, aimOn, kcap, chains);
                     if (kb >= 0) best = kb;
                 }
                 if (V29) { float k29 = Knap29(cs, me, f, pcs, energy, stars); if (k29 >= 0) best = k29; }     // 格式 29 的背包（包 2，Knap29.cs）

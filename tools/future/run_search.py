@@ -102,6 +102,7 @@ class RunTreeRunner(T.TreeRunner):
         print(f"整局奖励（检查点配置）：{self.rw}；应为 0 的项：{zero}；milestone_from {mf}（ramp {mr}，第 {ver} 版的里程碑系数 {self.ms_scale}）", flush=True)
         self.ctx = {}
         self.lab = None     # --labels：run() 打开的标签文件
+        self.roots = None   # LOCAL: --roots file opened by run()
         self.map_bias = {kv.split("=")[0]: float(kv.split("=")[1]) for kv in (a.map_bias or "").split(",") if "=" in kv}
         from sts2rl.catalog import Catalog
         self.vocab = Catalog().vocab
@@ -402,6 +403,15 @@ class RunTreeRunner(T.TreeRunner):
                     act = int(res["best"])
                     st["changed"] += 1
                 st["searches"] += 1
+                if self.roots is not None:      # LOCAL: per-root search record (--roots)
+                    self.roots.write(json.dumps({
+                        "v": self.version, "seed": seed, "step": nsteps, "act": int(o.act), "floor": int(o.floor), "room": room,
+                        "fight_act": fight["act"] if fight else None, "enc": fight["enc"] if fight else None, "in_combat": bool(o.in_combat),
+                        "n": n, "frame": base64.b64encode(raw).decode("ascii"),
+                        "keys": [json.loads(json.dumps(list(k), default=str)) for k in keys],
+                        "p": [round(float(x), 6) for x in p], "cands": res.get("cands"),
+                        "q": res.get("q", {}), "greedy": greedy, "best": int(res["best"]), "chosen": act,
+                        "sims": res.get("sims", 0), "ms": res.get("ms", 0.0)}, ensure_ascii=False) + "\n")
             if rsteps is not None:
                 rsteps.append(json.dumps(describe(o, act, p), separators=(",", ":")))
             hist.append(act)
@@ -454,6 +464,9 @@ def run(a) -> None:
         return
     R = RunTreeRunner(a)
     R.lab = open(Path(a.out) / f"labels_s{k}.jsonl", "a", encoding="utf-8") if a.run_labels else None
+    R.roots = open(Path(a.out) / f"roots_s{k}.jsonl", "a", encoding="utf-8") if a.roots else None     # LOCAL: --roots
+    import hashlib      # LOCAL: every result line records the SHA-256 of the engine DLL it was produced with
+    dll_sha = hashlib.sha256(Path(a.dll).read_bytes()).hexdigest()
     fh = open(res_path, "a", encoding="utf-8")
     t0 = time.time()
     try:
@@ -461,15 +474,20 @@ def run(a) -> None:
             R.acc = {}
             res = R.play_run(s)
             res["tree"] = {kk: R.acc.get(kk, 0) for kk in ("sims", "evals", "term", "err", "nodes", "chance", "roll")}
+            res["dll_sha256"] = dll_sha
             fh.write(json.dumps(res, ensure_ascii=False) + "\n"); fh.flush()
             if R.lab is not None:
                 R.lab.flush()
+            if R.roots is not None:
+                R.roots.flush()
             if i % 5 == 0:
                 print(f"{time.strftime('%H:%M:%S')} 分片 {k}：{i + 1}/{len(todo)}，{time.time() - t0:.0f} 秒", flush=True)
     finally:
         R.close()
         if R.lab is not None:
             R.lab.close()
+        if R.roots is not None:
+            R.roots.close()
     print("完", flush=True)
 
 
@@ -484,7 +502,7 @@ def parse(argv: list[str] | None = None):
                     help="--rooms 里的战斗用哪个模式的网络：run 为整局模式（默认，回传整局价值）；combat 为战斗模式（整场战斗贪心与搜索都用它，记分同题目，λ 宜用 0.03）；"
                          "hybrid 为出手与搜索先验用整局模式、叶子估值与记分用战斗模式")
     ap.add_argument("--macro-sims", type=int, default=0, help="局外决策（选牌、选路、商店、事件等）的一步前瞻：每个候选走一步，用整局价值估走完的局面；0 为不搜")
-    ap.add_argument("--dll", default=str(boss_pimc.REPO / "engine/Sts2Headless/bin/Release/net9.0/Sts2Headless.dll"))
+    ap.add_argument("--dll", default=boss_pimc.DEFAULT_DLL, required=boss_pimc.DEFAULT_DLL is None)
     ap.add_argument("--device", default="cuda"); ap.add_argument("--procs", type=int, default=8); ap.add_argument("--policy-seed", type=int, default=0)
     ap.add_argument("--tau", type=float, default=0.9); ap.add_argument("--k", type=int, default=4); ap.add_argument("--z", type=float, default=2.0)
     ap.add_argument("--cap", type=int, default=6000)
@@ -500,6 +518,9 @@ def parse(argv: list[str] | None = None):
     ap.add_argument("--replays", default="", help="每局另存整局回放到这个目录（胜率小模型的带搜索数据）；默认不存")
     ap.add_argument("--labels", action="store_true",
                     help="每个搜过的根写一行到 labels_s<分片>.jsonl：根帧原始字节与改进后的分布（训练中用搜索的试点，sts2rl/search_kl.py 读）")
+    ap.add_argument("--roots", action="store_true",
+                    help="LOCAL: every search writes one line to roots_s<shard>.jsonl (root frame, keys, priors, per-candidate Q and visits, "
+                         "greedy and chosen index); format in game-v0.111.1/tools/LOCAL_CHANGES.md")
     a = ap.parse_args(argv)
     a.run_labels = a.labels
     a.reseed_rewards = not a.no_reseed_rewards

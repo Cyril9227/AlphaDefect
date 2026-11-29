@@ -35,7 +35,7 @@ public static class Snapshot
             return JsonSerializer.Serialize(new Dictionary<string, object> { ["snapshot"] = Player(me) });
         // 商店：整个货架（含买不起、药水栏满不能买、已售出的），只供回放显示，不进模型的观测（2026-10-26 用户要求回放能看全货架）
         if (d.Kind == DecisionKind.Shop && s.CurrentRoom is MerchantRoom mr)
-            return JsonSerializer.Serialize(new Dictionary<string, object> { ["shop"] = Shelf(MegaCrit.Sts2.Core.Runs.RunManager.Instance.MerchantSynchronizer.GetLocalInventory(), me) });
+            return JsonSerializer.Serialize(new Dictionary<string, object> { ["shop"] = Shelf(mr.GetLocalInventory(), me) });
         if (started && s.CurrentRoom is CombatRoom room)
             return JsonSerializer.Serialize(new Dictionary<string, object>
             {

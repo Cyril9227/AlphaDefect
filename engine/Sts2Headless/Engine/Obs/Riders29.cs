@@ -59,8 +59,8 @@ public sealed partial class Observation
             // G50、G72：这一步新加的荆棘
             try
             {
-                if (card is MC.ChoBarbs && card.DynamicVars.TryGetValue("ChoBarbsPower", out var cb)) _thornsGain += (float)cb.BaseValue * plays;
-                else if (card is MC.Caltrops && card.DynamicVars.TryGetValue("ThornsPower", out var tp)) _thornsGain += (float)tp.BaseValue * plays;
+                // 本地移植（v0.111.1）：啾 倒刺（ChoBarbs，Fool 的牌）不存在，那一项删去
+                if (card is MC.Caltrops && card.DynamicVars.TryGetValue("ThornsPower", out var tp)) _thornsGain += (float)tp.BaseValue * plays;
             }
             catch { }
 

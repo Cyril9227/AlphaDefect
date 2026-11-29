@@ -121,7 +121,9 @@ public sealed partial class Observation
             switch (card)
             {
                 // v0.113.0 修正（F113）：恶魔之焰的卡面有了 CalculatedHits（预览已过拇指夹），不再用手牌张数覆盖
-                case MegaCrit.Sts2.Core.Models.Cards.FiendFire when !F113: return (OtherHand(card, me).Count, 1);
+                // 本地移植（v0.111.1，2026-11-30 预测列核查）：v0.111 的恶魔之焰没有 CalculatedHits（catalog v0.111.0 只有 Damage），段数写在 OnPlay 里
+                // （WithHitCount(手牌张数)）。F113 下不覆盖时段数退成 1；卡面没有 CalculatedHits 时照 F113 以前的口径用其余手牌张数（= v0.113.1 的 CalculatedHits 预览）
+                case MegaCrit.Sts2.Core.Models.Cards.FiendFire when !F113 || !card.DynamicVars.ContainsKey("CalculatedHits"): return (OtherHand(card, me).Count, 1);
                 case MegaCrit.Sts2.Core.Models.Cards.SecondWind: return (hits, OtherHand(card, me).Count(c => c.Type != CardType.Attack));
                 case MegaCrit.Sts2.Core.Models.Cards.EvilEye when card.CombatState is { } cs
                     && CombatManager.Instance.History.Entries.OfType<MegaCrit.Sts2.Core.Combat.History.Entries.CardExhaustedEntry>().Any(e => e.HappenedThisTurn(cs) && e.Actor == me.Creature):

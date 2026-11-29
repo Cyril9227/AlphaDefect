@@ -57,7 +57,7 @@ public sealed partial class Observation
     }
 
     /// <summary>打出这张牌会让手里其余的牌全部离开（消耗、弃掉、洗回）：之后的手牌数按 0 算空位。</summary>
-    static bool ClearsHand(CardModel c) => c is Stoke or StormOfSteel or CalculatedGamble or WheelOfFortune or FiendFire;
+    static bool ClearsHand(CardModel c) => c is Stoke or StormOfSteel or CalculatedGamble or FiendFire;      // 本地移植（v0.111.1）：塔罗“命运之轮”不存在，删去
 
     /// <summary>打出时先从手里消耗、弃掉几张（在抽牌、生成之前，空出的手牌位置可以再进牌）：燃烧契约、坚毅、烙印各 1 张，隐秘匕首 Cards 张。</summary>
     static int LeavesFirst(CardModel c, int others)
@@ -92,8 +92,7 @@ public sealed partial class Observation
             int D = draws.Count, R = discards.Count;
             float Var(string name) => c.DynamicVars.TryGetValue(name, out var v) ? (float)v.BaseValue : 0;
             bool tgtDead = tgt != null && killed != null && killed.Contains(tgt);
-            bool arrowed = tgt != null && NailHits(tgt);
-            bool mine = tgt != null && tgt.GetPowerInstances<ImpaledPower>().Any(p => p.Applier == me.Creature && p.Arrows.Count > 0);
+            // 本地移植（v0.111.1）：没有扎穿，arrowed、mine 恒为假，用到它们的 Fool 牌一并删去
             if (EnergyCards.Contains(c.GetType())) en += Var("Energy") * plays;
             if (DrawCards.Contains(c.GetType())) draw += Var("Cards") * plays;
             switch (c)
@@ -106,25 +105,16 @@ public sealed partial class Observation
                     en += left * (MathF.Pow(2, plays) - 1);
                     break;
                 }
-                case BowSmack when arrowed: en += Var("Energy") * plays; break;
                 case Sunder when tgtDead: en += Var("Energy"); break;
                 case Restlessness when pcs.Hand.Cards.Count == 1: en += Var("Energy"); draw += Var("Cards"); break;
                 case ForgottenRitual when CombatManager.Instance.History.Entries.OfType<MegaCrit.Sts2.Core.Combat.History.Entries.CardExhaustedEntry>()
                                              .Any(e => e.HappenedThisTurn(cs)):
                     en += Var("Energy"); break;
-                case CompileDriver or SteadyCadence:
+                case CompileDriver:      // 本地移植（v0.111.1）：平稳韵律不存在
                     if (c.DynamicVars.TryGetValue("CalculatedCards", out var cc) && cc is MegaCrit.Sts2.Core.Localization.DynamicVars.CalculatedVar cv) draw += (float)cv.Calculate(tgt) * plays;
                     break;
                 case DaggerThrow or EscapePlan: draw += plays; break;
-                case KiHop when arrowed: draw += Var("Cards") * plays; break;
-                case Wrest when mine: draw += Var("Cards"); break;
-                case KiChant when D + R > 0: gen += 1; break;
-                case Florescence or BlotOutTheSky: gen += 1; break;
-                case BrightenUp: gen += Var("Sadness") + Var("Joy"); break;
-                case Jest or SorrowfulStrike: gen += Var("Cards") * plays; break;
-                case Vitriol or Rummage: gen += plays; break;
-                case MourningBlow: gen += 1; break;
-                case LockedIn when draws.Any(IsShoot): gen += 1; break;
+                // 本地移植（v0.111.1）：叽 跳跃、拧下、叽 唱诵、怒放、遮天蔽日、活跃气氛、说笑、哀伤打击、刻薄、翻找、悲痛一击、凝神（Fool 的牌）不存在，删去
                 // 微光、光子切割、深谋远虑：抽 Cards 张之后从手里选 1 张放回抽牌堆顶，净进手少 1（R1-储君；Glimmer.cs:29-34、PhotonCut.cs:35-36、ThinkingAhead.cs），在封顶之后扣
                 case Glimmer or PhotonCut or ThinkingAhead: back += 1; break;
                 // ---- G14 铁甲战士（R1-铁甲第 4 条） ----
@@ -171,11 +161,7 @@ public sealed partial class Observation
                     draw += Var("Cards"); break;
                 case Dredge: gen += Math.Min(Var("Cards"), Math.Min(space, R)); break;
                 case Graveblast: gen += Math.Min(plays, R); break;
-                // ---- G14 愚者塔罗（R1-愚者 G3） ----
-                case TheWorld: gen += Math.Min(Var("Cards"), Math.Min(space, R)); break;
-                case TheMoon or TheLovers: gen += space; break;
-                case TheHierophant: gen += Var("Cards"); break;
-                case WheelOfFortune: draw += Var("Cards"); break;
+                // ---- G14 愚者塔罗（R1-愚者 G3）。本地移植（v0.111.1）：塔罗牌不存在，删去 ----
                 // ---- G65 疯狂科学技能型（MadScience.cs:276-286；附加效果只看 Rider） ----
                 case MadScience ms:
                     switch (ms.TinkerTimeRider)
@@ -195,14 +181,8 @@ public sealed partial class Observation
                 && !pcs.AllCards.OfType<SovereignBlade>().Any(b => b.Pile == null || b.Pile.Type != PileType.Exhaust))
                 gen += 1;
             // 拔箭与射箭（照 CardGains）
-            var (rh, rd, shots) = c.Type == CardType.Attack || c is Recall or Uproot or Wrest ? ArrowsOut(c, tgt, me, tgtDead) : (0, 0, 0);
-            if (c is EpicRetrieval) en += Var("Energy") * (rh + rd);
-            if (rh + rd > 0 && me.Creature.GetPower<YahPower>() is { } yah && !InternalFlag(yah, "triggeredThisTurn")) en += yah.Amount;
-            int after = pcs.AvailableArrowCount - shots + rh + rd;
-            if (shots > 0) gen += discards.Count(x => x is WhistlingArrows);
-            if (c is TrickShot && pcs.AvailableArrowCount >= 1) gen += 1;
-            if (c is ArrowStab && after >= 1 && discards.Any(IsShoot)) gen += 1;
-            if (IsMelody(c) && me.Creature.GetPower<MotifPower>() is { } motif) draw += motif.Amount * NewMelodyTags(me, c);
+            // 本地移植（v0.111.1）：没有箭，ArrowsOut 恒为 (0, 0, 0)（攻击牌照旧调用一次，保留它对 Preview 的调用）；取箭神技、呀！、呼哨箭矢、花样射击、箭矢戳击、曲中意不存在，删去
+            if (c.Type == CardType.Attack) ArrowsOut(c, tgt, me, tgtDead);
 
             // ---- 能力带出的（G14） ----
             var pw = me.Creature;
@@ -258,7 +238,7 @@ public sealed partial class Observation
             if (c.DynamicVars.TryGetValue("VulnerablePower", out var vv) && vv.BaseValue > 0 && c is not MadScience) return true;
             return c switch
             {
-                Uppercut or Shockwave or Expose or Putrefy or TheEmpress => true,
+                Uppercut or Shockwave or Expose or Putrefy => true,      // 本地移植（v0.111.1）：塔罗“女皇”不存在，删去
                 MoltenFist => tgt != null && tgt.GetPowerAmount<VulnerablePower>() > 0,
                 _ => false,
             };
@@ -394,8 +374,7 @@ public sealed partial class Observation
                 case PT.LiquidMemories when pcs.DiscardPile.Cards.Count > 0: gen += 1; break;
                 case PT.DropletOfPrecognition when pcs.DrawPile.Cards.Count > 0: gen += 1; break;
                 case PT.CunningPotion or PT.PotOfGhouls or PT.CosmicConcoction: gen += Var("Cards"); break;
-                case PT.CrystallineEuphoria: gen += space; break;
-                case PT.BottledSong: gen += 3; break;
+                // 本地移植（v0.111.1）：结晶欣快、瓶中之歌（v0.113 药水）不存在，删去
             }
         }
         catch { }

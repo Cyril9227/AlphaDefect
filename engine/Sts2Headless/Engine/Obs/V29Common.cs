@@ -49,7 +49,7 @@ public sealed partial class Observation
         var dealer = c.Owner.Creature;
         foreach (var l in ls) n += l.ModifyDamageAdditive(t, n, props, dealer, c, null);
         foreach (var l in ls) n *= l.ModifyDamageMultiplicative(t, n, props, dealer, c, null);
-        foreach (var l in ls) n *= l.ModifyDamageMultiplicativeLate(t, n, props, dealer, c, null);
+        // 本地移植（v0.111.1）：v0.111 的 Hook.ModifyDamage 没有晚乘法这一步（ModifyDamageMultiplicativeLate 是 v0.113 加的），删去
         foreach (var l in ls) { var x = l.ModifyDamageCap(t, props, dealer, c, null); if (n > x) n = x; }
         return MathF.Floor((float)Math.Max(0m, n));
     }

@@ -46,12 +46,12 @@ public sealed class UiFlows : IDisposable
     {
         CombatsWon++;
         if (room.Encounter.ShouldGiveRewards) TaskHelper.RunSafely(room.OfferRoomEndRewards());
-        else TaskHelper.RunSafely(RunManager.Instance.ProceedFromTerminalRewardsScreenAsync());   // v0.113.0 原名改成同步包装，异步版加了 Async
+        else TaskHelper.RunSafely(RunManager.Instance.ProceedFromTerminalRewardsScreen());   // 本地移植（v0.111.1）：v0.111 的异步版就叫这个名字（v0.113.0 才加 Async 后缀）
     }
 
     /// <summary>NTreasureRoomRelicCollection.AnimateRelicAwards 的逻辑部分：按结果类型排序后发放遗物，其余玩家的抓取袋移到备用池。</summary>
     /// v0.113.0 加了 isFinished（Blitz 模式单人时宝箱分两轮挑；普通模式只有一轮，恒为 true），发放逻辑本身没变。
-    static void OnRelicsAwarded(List<RelicPickingResult> results, bool isFinished)
+    static void OnRelicsAwarded(List<RelicPickingResult> results)   // 本地移植（v0.111.1）：没有 isFinished
     {
         var state = RunManager.Instance.DebugOnlyGetState()!;
         results.Sort((a, b) => a.type.CompareTo(b.type));

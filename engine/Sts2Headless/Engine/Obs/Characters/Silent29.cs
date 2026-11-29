@@ -94,20 +94,7 @@ public sealed partial class Observation
             case BouncingFlask when hittable.Count == 1:
                 for (int i = 0; i < card.DynamicVars.Repeat.IntValue; i++) Dt<PoisonPower>(hittable[0], card.DynamicVars.Poison.BaseValue);
                 break;
-            case Vitriol when tgt != null:
-                Dt<WeakPower>(tgt, card.DynamicVars.Weak.BaseValue); break;
-            case TheEmpress when tgt != null:
-                Dt<WeakPower>(tgt, card.DynamicVars["Power"].BaseValue);
-                if (vulRule) Dt<VulnerablePower>(tgt, card.DynamicVars["Power"].BaseValue);
-                explicitVul = true; break;
-            case HobblingShot when tgt != null && r < pcs.AvailableArrowCount:
-                Dt<WeakPower>(tgt, card.DynamicVars["Power"].BaseValue);
-                if (vulRule) Dt<VulnerablePower>(tgt, card.DynamicVars["Power"].BaseValue);
-                explicitVul = true; break;
-            case Nail when tgt != null && NailHits(tgt):
-                Dt<WeakPower>(tgt, card.DynamicVars["Power"].BaseValue);
-                if (vulRule) Dt<VulnerablePower>(tgt, card.DynamicVars["Power"].BaseValue);
-                explicitVul = true; break;
+            // 本地移植（v0.111.1）：刻薄、女皇、蹒跚射击、钉住（Fool 的牌）都不存在，四个分支删去
             case Suppress when tgt != null:
                 Dt<WeakPower>(tgt, card.DynamicVars.Weak.BaseValue); break;
             case Shockwave:
@@ -267,13 +254,8 @@ public sealed partial class Observation
                     add[tgt] = add.GetValueOrDefault(tgt) + es.BaseValue * plays;
             }
 
+            // 本地移植（v0.111.1）：指挥棒（ConductorsBaton）与旋律标签都不存在，倍率恒为 1
             decimal mult = 1m;
-            if (card != null && !me.Creature.HasPower<ConductorsBatonPower>()
-                && me.Relics.FirstOrDefault(x => x is MegaCrit.Sts2.Core.Models.Relics.ConductorsBaton) is { } baton && !baton.IsMelted && !UsedThisTurn(baton)
-                && (PlayedWah(me) || card.Tags.Contains(CardTag.Wah))
-                && (PlayedCho(me) || card.Tags.Contains(CardTag.Cho))
-                && (PlayedKi(me) || card.Tags.Contains(CardTag.Ki)))
-                mult = ModelDb.Power<ConductorsBatonPower>().DynamicVars["DamageDecrease"].BaseValue;
 
             // 这一步之后、敌方回合里的生命与灾厄（不死符文、灾厄处决用）
             float HpAfter(Creature f)
@@ -347,7 +329,7 @@ public sealed partial class Observation
             if (DrawCards.Contains(card.GetType()) && card.DynamicVars.TryGetValue("Cards", out var cv)) n += (float)cv.BaseValue * plays;
             switch (card)
             {
-                case CompileDriver or SteadyCadence:
+                case CompileDriver:      // 本地移植（v0.111.1）：平稳韵律不存在
                     if (card.DynamicVars.TryGetValue("CalculatedCards", out var cc) && cc is MegaCrit.Sts2.Core.Localization.DynamicVars.CalculatedVar ccv) n += (float)ccv.Calculate(tgt) * plays;
                     break;
                 case DaggerThrow or EscapePlan: n += plays; break;

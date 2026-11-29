@@ -15,7 +15,7 @@ namespace Sts2Headless;
 /// </summary>
 public static class SelfCheck
 {
-    static readonly string[] Chars = { "IRONCLAD", "SILENT", "DEFECT", "REGENT", "NECROBINDER", "FOOL" };   // v0.113.0 加了第六个角色 FOOL
+    static readonly string[] Chars = { "IRONCLAD", "SILENT", "DEFECT", "REGENT", "NECROBINDER" };   // 本地移植（v0.111.1）：没有第六个角色 FOOL（v0.113.0 才加）
     /// <summary>引擎代码里直接写的词表键（不经 ModelDb 的），新版词表里应该都有。</summary>
     static readonly string[] CodeKeys = { "STAT:STARS", "CARDMOD:REPLAY", "CARDMOD:COST_NEXT_TURN", "CARDMOD:COST_AFTER_PLAY", "CARDMOD:COPY", "CARDMOD:RETURN_NEXT_TURN", "CARDMOD:BRIDGE_POOL", Vocab.ShopRemoval };
 
@@ -91,7 +91,12 @@ public static class SelfCheck
         {
             // 招式键按各怪物的招式表核对，其余看当前游戏应有的键
             bool live = k.StartsWith("MOVE:") ? monsters.Any(m => Catalog.MoveKeys(m).Contains(k)) : wantSet.Contains(k);
-            if (!live) { problems++; Line($"缺  别名的新键 {k}（当前游戏不输出它，别名失效）"); }
+            // 本地移植（game-v0.111.1）：别名的新键是 v0.113 的名字，v0.111.1 本来就输出老键（老键直接就是那个 ID），新键不输出是预期的，放宽为：
+            // 新键或老键有一个是当前游戏会输出的键就算通过（老键在用时只记一行说明，不算问题）
+            string oldKey = Vocab.AllKeys[id];
+            bool oldLive = oldKey.StartsWith("MOVE:") ? monsters.Any(m => Catalog.MoveKeys(m).Contains(oldKey)) : wantSet.Contains(oldKey);
+            if (!live && oldLive) Line($"旧名  别名的新键 {k} 当前游戏不输出，老键 {oldKey} 在用（v0.111 用老名字，预期）");
+            else if (!live) { problems++; Line($"缺  别名的新键 {k}（当前游戏不输出它，别名失效）"); }
             else if (all) Line($"有  别名 {k} → {Vocab.AllKeys[id]}");
         }
 

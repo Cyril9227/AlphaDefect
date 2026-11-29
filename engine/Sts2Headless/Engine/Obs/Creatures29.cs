@@ -70,7 +70,7 @@ public sealed partial class Observation
         [(typeof(Nibbit), "HISS_MOVE")] = G29(Prop<Nibbit>("HissStrengthGain")),
         [(typeof(Ovicopter), "NUTRITIONAL_PASTE_MOVE")] = G29(Prop<Ovicopter>("NutritionalPasteStrengthAmount")),
         [(typeof(PhantasmalGardener), "ENLARGE_MOVE")] = G29(Prop<PhantasmalGardener>("EnlargeStr")),
-        [(typeof(Queen), "BURN_BRIGHT_FOR_ME_MOVE")] = G29(ally: _ => MegaCrit.Sts2.Core.Helpers.AscensionHelper.IsDread() ? 2 : 1),
+        [(typeof(Queen), "BURN_BRIGHT_FOR_ME_MOVE")] = G29(ally: _ => 1),      // 本地移植（v0.111.1）：没有恐惧模式（AscensionHelper.IsDread 恒为假）
         [(typeof(Queen), "ENRAGE_MOVE")] = G29(N29(2)),
         [(typeof(Rocket), "CHARGE_UP_MOVE")] = G29(Prop<Rocket>("ChargeUpStrengthGain")),
         [(typeof(ScrollOfBiting), "MORE_TEETH")] = G29(N29(2)),
@@ -92,7 +92,8 @@ public sealed partial class Observation
         // 遗忘者：瘴气偷玩家的敏捷，它的“恐惧”伤害 = 基础值 + 自己的敏捷（TheForgotten.cs:24-31,53-60），等同于给这一招的基础值加
         [(typeof(TheForgotten), "MIASMA")] = G29(Prop<TheForgotten>("DebilitatingSmogDexStealAmount")),
         [(typeof(TurretOperator), "RELOAD_MOVE")] = G29(N29(1)),
-        [(typeof(Vantom), "PREPARE_MOVE")] = G29(Prop<Vantom>("PrepareStrength")),
+        // 本地移植（v0.111.1）：v0.111 的万托姆没有 PrepareStrength 属性，数值在私有字段 _prepareStrength 里（v0.113 改成了属性）
+        [(typeof(Vantom), "PREPARE_MOVE")] = G29(FieldNum<Vantom>("_prepareStrength")),
         [(typeof(Wriggler), "WRIGGLE_MOVE")] = G29(N29(2)),
     };
 
@@ -116,7 +117,7 @@ public sealed partial class Observation
         [(typeof(Ovicopter), "TENDERIZER_MOVE")] = N29(2),
         [(typeof(OwlMagistrate), "VERDICT")] = N29(4),
         [(typeof(Queen), "YOU_ARE_MINE_MOVE")] = N29(99),
-        [(typeof(Queen), "DREAD_INITIAL_MOVE")] = N29(99),
+        // 本地移植（v0.111.1）：女王的 DREAD_INITIAL_MOVE 只在恐惧模式（v0.113 内容）出现，v0.111 没有这一招，删去
         [(typeof(SoulFysh), "SCREAM_MOVE")] = Prop<SoulFysh>("ScreamMoveAmount"),
         [(typeof(SoulNexus), "DRAIN_LIFE_MOVE")] = N29(2),
         [(typeof(TerrorEel), "TERROR_MOVE")] = N29(99),
@@ -420,7 +421,7 @@ public sealed partial class Observation
         foreach (var l in ls) n += l.ModifyDamageAdditive(target, n, props, dealer, null, null);
         foreach (var l in ls) n *= l.ModifyDamageMultiplicative(target, n, props, dealer, null, null);
         n *= extraMult;
-        foreach (var l in ls) n *= l.ModifyDamageMultiplicativeLate(target, n, props, dealer, null, null);
+        // 本地移植（v0.111.1）：v0.111 的 Hook.ModifyDamage 没有晚乘法这一步（ModifyDamageMultiplicativeLate 是 v0.113 加的），删去
         foreach (var l in ls) { var x = l.ModifyDamageCap(target, props, dealer, null, null); if (n > x) n = x; }
         return Math.Max(0, (int)Math.Max(0m, n));
     }

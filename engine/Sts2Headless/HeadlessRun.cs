@@ -27,7 +27,7 @@ public static class HeadlessRun
     /// <summary>建立一局（到 Launch 为止，不进入第一幕）：全解锁、无修改器，模式按 Mode（默认标准模式）。</summary>
     public static async Task CreateRun(string characterId, int ascension, string seed)
     {
-        if (Mode == GameMode.Dread) ascension = 10;
+        // 本地移植（v0.111.1）：没有 GameMode.Dread，原有的“恐惧模式进阶固定为 10”删去（Server 拒绝 dread）
         CharacterModel character = ModelDb.AllCharacters.First(c => c.Id.Entry == characterId);
         // 同游戏 StartRunLobby.BeginRunLocally：64 位哈希（XxHash64）原样传给 Rng(ulong, string)。
         // 原来先转 (uint) 截掉了高 32 位，等于换了个种子，第一幕约一半与实机不同（2026-10-31 实机对照，决策记录 227）
@@ -35,7 +35,7 @@ public static class HeadlessRun
         var acts = ActModel.GetRandomList(actRng, UnlockState.all, isMultiplayer: false).ToList();
         var player = Player.CreateForNewRun(character, UnlockState.all, 1uL);
         var state = RunState.CreateForNewRun(new[] { player }, acts.Select(a => a.ToMutable()).ToList(),
-            Array.Empty<ModifierModel>(), Mode, isCustom: false, ascension, seed);   // v0.113.0 加了 isCustom（选角色界面的普通局传 false）
+            Array.Empty<ModifierModel>(), Mode, ascension, seed);   // 本地移植（v0.111.1）：v0.111 的 CreateForNewRun 没有 isCustom（v0.113.0 才加）
         RunManager.Instance.SetUpNewSingleplayer(state, shouldSave: false);
         await RunManager.Instance.FinalizeStartingRelics();
         if (BonusHp != 0)

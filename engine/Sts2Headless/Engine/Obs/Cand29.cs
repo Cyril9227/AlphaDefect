@@ -161,12 +161,7 @@ public sealed partial class Observation
             float Blk(decimal amount, ValueProp props) => MathF.Floor((float)Math.Max(0m, MegaCrit.Sts2.Core.Hooks.Hook.ModifyBlock(cs, me.Creature, amount, props, c, null, out _)));
             if (c is Entrench && me.Creature.Block > 0)
                 add += Blk(me.Creature.Block * (decimal)(Math.Pow(2, plays) - 1), ValueProp.Unpowered | ValueProp.Move);
-            if (c.Enchantment is { GainsBlock: true } en && en.DynamicVars.TryGetValue("Block", out var eb) && eb.BaseValue > 0)
-            {
-                float first = Blk(eb.BaseValue, ValueProp.Move);
-                float stretch = me.Creature.GetPower<StretchPower>() is { } st && plays > 1 ? st.Amount : 0;
-                add += first + (plays - 1) * Math.Max(0, first - stretch);
-            }
+            // 本地移植（v0.111.1）：v0.111 的附魔没有 GainsBlock（v0.113 加的；v0.111.1 的附魔都不带 Block 数值，sim-tables 核对），拉伸也不存在：这一项删去
             if (c is Fisticuffs && tgt != null)
             {
                 var (pd, _, hits) = Preview(c, tgt);
@@ -372,7 +367,7 @@ public sealed partial class Observation
                 preNow += th + GalvanizedSelfDamage(played, me);
                 stunA = st1;
                 handAfter = ClearsHand(played) ? 0 : Math.Max(0, hand - 1 + _autoHand - LeavesFirst(played, hand - 1));
-                if (played is CalculatedGamble or WheelOfFortune) extraDiscard = OthersInHand(pcs, played);
+                if (played is CalculatedGamble) extraDiscard = OthersInHand(pcs, played);      // 本地移植（v0.111.1）：塔罗“命运之轮”不存在
                 gain = CardGains29(played, tgt, me, killed) + RelicGains29(played, tgt, me, killed, plays) + new Gain29(_autoGain.energy, 0, _autoGain.cards);
                 // 永世沙漏的凋萎存在（同 CandGains）：倒数到 0 时往手里塞一张凋萎，每 6 张一轮
                 foreach (var f in cs.Creatures)
@@ -419,12 +414,10 @@ public sealed partial class Observation
         // G50 候选 17：这一步之后的可用箭数
         try
         {
-            int arrows = pcs.AvailableArrowCount;
-            if (played != null && (played.Type == CardType.Attack || played is Recall or Uproot or Wrest))
-            {
-                var (rh, rd, shots) = ArrowsOut(played, tgt, me, tgt != null && killed != null && killed.Contains(tgt));
-                arrows = arrows - shots + rh + rd;
-            }
+            // 本地移植（v0.111.1）：没有箭位，可用箭数恒为 0；ArrowsOut 照旧对攻击牌调用一次（保留它对 Preview 的调用）
+            int arrows = 0;
+            if (played != null && played.Type == CardType.Attack)
+                ArrowsOut(played, tgt, me, tgt != null && killed != null && killed.Contains(tgt));
             _cy[3] = Math.Max(0, arrows);
         }
         catch { }
@@ -503,7 +496,7 @@ public sealed partial class Observation
             };
         }
         catch { }
-        bool extraNext = (played is TheHangedMan) || (ch.Kind == ActionKind.UsePotion && ch.A is PT.Ambergris);
+        bool extraNext = ch.Kind == ActionKind.UsePotion && ch.A is PT.Ambergris;      // 本地移植（v0.111.1）：倒吊人不存在
         if (extraNext) skip = cs.Creatures.Where(c => !c.IsPlayer && c.Side != me.Creature.Side && c.IsAlive).ToList();
         CardModel? gone = played != null && played.HasTurnEndInHandEffect ? played : sel?.Card;
         // G32 恶魔之舌：遗物活着、本回合没触发时，这一步的第一次自伤会回同样多的血
@@ -529,7 +522,7 @@ public sealed partial class Observation
             float heal29 = played is NotYet ny0 && ny0.DynamicVars.TryGetValue("Heal", out var hv0) ? (float)hv0.BaseValue * plays : 0;
             if (sureDeath) c10 = Math.Min(me.Creature.MaxHp, me.Creature.CurrentHp + heal29) - selfLoss2;
             c10 += selfLoss2;
-            if (extraNext && played is TheHangedMan hm && !(selfLoss > 0)) c10 += CardSelfHpLoss(me, hm);
+            // 本地移植（v0.111.1）：倒吊人自己失去的生命一项删去（牌不存在）
             // 第 5 步：流沙（同格式 28）
             if (_devourer != null && !(skip?.Any(x => ReferenceEquals(x, _devourer)) ?? false) && played is not FranticEscape)
                 c10 = me.Creature.CurrentHp;

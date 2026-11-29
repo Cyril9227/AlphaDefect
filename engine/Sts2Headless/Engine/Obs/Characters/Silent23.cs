@@ -99,14 +99,7 @@ public sealed partial class Observation
                         accel += (int)card.DynamicVars["Accelerant"].BaseValue; break;
                     // v0.113.0 修正（F113，Fx23 所在的格式 23、25）：刻薄（Vitriol.OnPlay：目标上虚弱）、女皇（塔罗：虚弱 + 易伤）、蹒跚射击（射出箭才上，ShootArrowAtTarget 返回真；
                     // 只有前“可用箭数”次打出有箭）、钉住（目标被扎穿才生效，Nail.OnPlay）。易伤不改敌人的攻击，这里只算虚弱
-                    case Vitriol when F113 && tgt != null:
-                        Debuff<WeakPower>(tgt, card.DynamicVars.Weak.BaseValue); break;
-                    case TheEmpress when F113 && tgt != null:
-                        Debuff<WeakPower>(tgt, card.DynamicVars["Power"].BaseValue); break;
-                    case HobblingShot when F113 && tgt != null && r < pcs.AvailableArrowCount:
-                        Debuff<WeakPower>(tgt, card.DynamicVars["Power"].BaseValue); break;
-                    case Nail when F113 && tgt != null && NailHits(tgt):
-                        Debuff<WeakPower>(tgt, card.DynamicVars["Power"].BaseValue); break;
+                    // 本地移植（v0.111.1）：刻薄、女皇、蹒跚射击、钉住（Fool 的牌）都不存在，四个分支删去
                     // v0.113.0 修正第四轮（F113）：压制（古老牙齿把中和换成它，先打后上虚弱）、冲击波（全体虚弱 + 易伤）、疯狂科学的“削弱”附加效果（目标虚弱）
                     case Suppress when F113 && tgt != null:
                         Debuff<WeakPower>(tgt, card.DynamicVars.Weak.BaseValue); break;
@@ -173,13 +166,8 @@ public sealed partial class Observation
 
             // v0.113.0 修正（F113）：这张牌打完本回合三种旋律都有、指挥棒本回合还没触发时，给玩家挂指挥棒能力：到下回合开始受到的有力攻击 ×0.75
             // （ConductorsBaton.AfterCardPlayed：MelodiesThisTurn ≥ 3；ConductorsBatonPower 的 DamageDecrease），敌人这回合的每段攻击都乘
+            // 本地移植（v0.111.1）：指挥棒（ConductorsBaton）与旋律标签都不存在，倍率恒为 1
             decimal mult = 1m;
-            if (F113 && card != null && !me.Creature.HasPower<ConductorsBatonPower>()
-                && me.Relics.FirstOrDefault(x => x is MegaCrit.Sts2.Core.Models.Relics.ConductorsBaton) is { } baton && !baton.IsMelted && !UsedThisTurn(baton)
-                && (PlayedWah(me) || card.Tags.Contains(CardTag.Wah))
-                && (PlayedCho(me) || card.Tags.Contains(CardTag.Cho))
-                && (PlayedKi(me) || card.Tags.Contains(CardTag.Ki)))
-                mult = ModelDb.Power<ConductorsBatonPower>().DynamicVars["DamageDecrease"].BaseValue;
             Dictionary<Creature, FoeMod>? mod = null;
             foreach (var f in foes)
             {

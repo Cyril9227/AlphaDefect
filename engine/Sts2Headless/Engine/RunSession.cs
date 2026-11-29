@@ -161,7 +161,7 @@ public sealed class RunSession : IDisposable
 
     // v0.113.0 起选牌器挂在每局的 RunManager.CardSelectorStack 上（每个玩家一个栈），原来的全局 CardSelectCmd.PushSelector 没了；
     // 照游戏 AutoSlayer 的做法用静态的 SetTestSelector：玩家的栈为空时用它，游戏自己压的（低语耳环自动打牌）照旧在上面
-    RunSession() => _selectorScope = MegaCrit.Sts2.Core.CardSelection.CardSelectorStack.SetTestSelector(Selector);
+    RunSession() => _selectorScope = CardSelectCmd.PushSelector(Selector);   // 本地移植（v0.111.1）：v0.111 没有 CardSelectorStack，用全局 PushSelector（同 game-v0.111.0 引擎）
 
     /// <summary>战斗模式：只打一场，战斗结束即结束。</summary>
     public bool CombatOnly { get; private set; }
@@ -520,11 +520,11 @@ public sealed class RunSession : IDisposable
             if (room.RoomType == RoomType.Boss || room.IsVictoryRoom)
             {
                 if (s.Map.SecondBossMapPoint != null && s.CurrentMapCoord == s.Map.BossMapPoint.coord)
-                    await RunManager.Instance.ProceedFromTerminalRewardsScreenAsync();
+                    await RunManager.Instance.ProceedFromTerminalRewardsScreen();
                 else
                     RunManager.Instance.ActChangeSynchronizer.SetLocalPlayerReady();
             }
-            else await RunManager.Instance.ProceedFromTerminalRewardsScreenAsync();
+            else await RunManager.Instance.ProceedFromTerminalRewardsScreen();
         });
         if (t.IsFaulted) throw t.Exception!;
     }
@@ -884,7 +884,7 @@ public sealed class RunSession : IDisposable
 
     Decision ShopDecision(MerchantRoom m)
     {
-        var inv = RunManager.Instance.MerchantSynchronizer.GetLocalInventory();   // v0.113.0：货架从 MerchantRoom 挪到 MerchantSynchronizer（进店时 OnMerchantEntered 生成）
+        var inv = m.GetLocalInventory();   // 本地移植（v0.111.1）：货架仍在 MerchantRoom 上（同 game-v0.111.0 引擎）   // v0.113.0：货架从 MerchantRoom 挪到 MerchantSynchronizer（进店时 OnMerchantEntered 生成）
         // NMerchantCardRemoval：有遗物等禁止商店删牌时，进店即标记删牌已用
         if (!_shopInitialized)
         {
@@ -924,13 +924,13 @@ public sealed class RunSession : IDisposable
             if (e is MerchantPotionEntry && !Me.HasOpenPotionSlots) continue;
             if (e is MerchantCardRemovalEntry removal)
             {
-                // 删牌成功后游戏自己 SetUsed（v0.113.0 起；之前由 HeadlessFixes 补）；取消删牌也算失败，本次进店不再提供
+                // 本地移植（v0.111.1）：删牌成功后的 SetUsed 由 HeadlessFixes 补上（v0.113.0 起游戏自己做）；取消删牌也算失败，本次进店不再提供
                 if (removal.Used) continue;
-                d.Add(ActionKind.Buy, $"买 删牌 ({e.Cost})", async () => { if (await removal.OnTryPurchaseUnsynchronized(inv)) _failed.Clear(); else _failed.Add(removal); }, a: removal, f0: e.Cost);
+                d.Add(ActionKind.Buy, $"买 删牌 ({e.Cost})", async () => { if (await removal.OnTryPurchaseWrapper(inv)) _failed.Clear(); else _failed.Add(removal); }, a: removal, f0: e.Cost);
                 continue;
             }
             // 购买会失败但不扣钱（如有禁用药水的遗物、牌加不进牌组）；买成功后局面变了，之前失败的可以再试
-            d.Add(ActionKind.Buy, $"买 {EntryLabel(e)} ({e.Cost})", async () => { if (await e.OnTryPurchaseUnsynchronized(inv)) _failed.Clear(); else _failed.Add(e); },
+            d.Add(ActionKind.Buy, $"买 {EntryLabel(e)} ({e.Cost})", async () => { if (await e.OnTryPurchaseWrapper(inv)) _failed.Clear(); else _failed.Add(e); },
                   a: EntryObject(e), f0: e.Cost);
         }
     }
@@ -981,7 +981,7 @@ public sealed class RunSession : IDisposable
         if (RewardsFlow.AutoRelics && relics.Count == 1 && RewardsFlow.IsNoDownside(relics[0]))
         {
             _relicDecided = true;
-            var pick = Pump.Instance.Start(async () => { sync.PickRelicLocally(0); await RunManager.Instance.ProceedFromTerminalRewardsScreenAsync(); });
+            var pick = Pump.Instance.Start(async () => { sync.PickRelicLocally(0); await RunManager.Instance.ProceedFromTerminalRewardsScreen(); });
             if (pick.IsFaulted) throw pick.Exception!;
             if (!pick.IsCompleted) _inflight.Add((pick, "自动拿宝箱遗物 " + relics[0].Id.Entry));
             return GetDecision();
@@ -990,9 +990,9 @@ public sealed class RunSession : IDisposable
         for (int i = 0; i < relics.Count; i++)
         {
             int k = i;
-            d.Add(ActionKind.PickRelic, "拿 " + relics[i].Id.Entry, async () => { _relicDecided = true; sync.PickRelicLocally(k); await RunManager.Instance.ProceedFromTerminalRewardsScreenAsync(); }, a: relics[i]);
+            d.Add(ActionKind.PickRelic, "拿 " + relics[i].Id.Entry, async () => { _relicDecided = true; sync.PickRelicLocally(k); await RunManager.Instance.ProceedFromTerminalRewardsScreen(); }, a: relics[i]);
         }
-        d.Add(ActionKind.SkipRelic, "跳过", async () => { _relicDecided = true; sync.SkipRelicLocally(); await RunManager.Instance.ProceedFromTerminalRewardsScreenAsync(); });
+        d.Add(ActionKind.SkipRelic, "跳过", async () => { _relicDecided = true; sync.SkipRelicLocally(); await RunManager.Instance.ProceedFromTerminalRewardsScreen(); });
         AddPotionActions(d);
         return d;
     }

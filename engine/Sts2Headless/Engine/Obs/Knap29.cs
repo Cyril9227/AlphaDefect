@@ -135,7 +135,7 @@ public sealed partial class Observation
             foreach (var pw in me.Creature.Powers)
             {
                 if (pw is SlothPower) kcap = Math.Min(kcap, Math.Max(0, pw.Amount - pw.DisplayAmount));
-                else if (pw is EncorePower) kcap = Math.Min(kcap, Math.Max(0, pw.DisplayAmount));
+                // 本地移植（v0.111.1）：安可（EncorePower）不存在，删去
             }
             foreach (var r in me.Relics)
                 if (r is VelvetChoker && RelicLive(r)) kcap = Math.Min(kcap, Math.Max(0, r.DynamicVars.Cards.IntValue - r.DisplayAmount));
@@ -164,7 +164,7 @@ public sealed partial class Observation
                 }
                 catch { return false; }
             }).ToList();
-            playable = playable.Where(c => !(c is MegaCrit.Sts2.Core.Models.Cards.GodByrd)).ToList();
+            // 本地移植（v0.111.1）：异鸟猛击（GodByrd）不存在，这一步删去
             ringing = me.Creature.HasPower<RingingPower>() && playable.Count(c => c.Affliction is MegaCrit.Sts2.Core.Models.Afflictions.Ringing) >= 2;
             if (ringing) conditions = true;
             int E = energy0 - nEnth * 2;
@@ -174,14 +174,13 @@ public sealed partial class Observation
 
             // ---------- 箭、免费层、多打层、首张加成（同 KnapForFoe）
             arrowDim = playable.Any(IsShoot);
-            avail = pcs.AvailableArrowCount;
-            int kvN = Math.Clamp(me.Creature.GetPowerAmount<KiVersePower>(), 0, 3);
+            avail = 0;      // 本地移植（v0.111.1）：没有箭位
+            int kvN = 0;    // 本地移植（v0.111.1）：叽 诗句不存在
             int otp = Math.Clamp(me.Creature.GetPowerAmount<OneTwoPunchPower>(), 0, 3);
-            bool aimOn = me.Creature.HasPower<AimPower>() || me.Creature.HasPower<QuietusPower>();
+            bool aimOn = false;      // 本地移植（v0.111.1）：瞄准、寂灭不存在
             int voidLeft = VoidLeft(me);
             voidOn = voidLeft > 0;
-            int chord = !PlayedWah(me) ? me.Creature.GetPowerAmount<ViolentChordPower>() : 0;
-            int explo = me.Creature.GetPowerAmount<ExplosiveArrowsPower>();
+            int chord = 0, explo = 0;      // 本地移植（v0.111.1）：暴力和弦、爆炸箭矢不存在
             var unp = MegaCrit.Sts2.Core.ValueProps.ValueProp.Unpowered;
             if (fHit && chord > 0) chordDmg = HitDmg(cs, f, me.Creature, chord, unp, null);
             if (fHit && explo > 0) exploDmg = HitDmg(cs, f, me.Creature, explo, unp, null);
@@ -219,7 +218,7 @@ public sealed partial class Observation
                     k.Attack = card.Type == CardType.Attack;
                     k.Shoot = arrowDim && IsShoot(card);
                     k.Melody = IsMelody(card);
-                    k.Wah = card.Tags.Contains(CardTag.Wah);
+                    k.Wah = false;      // 本地移植（v0.111.1）：没有哇标签
                     k.IsMaul = card is Maul;
                     k.IsFiend = card is FiendFire;
                     k.BoundLike = (chains && card.Affliction is MegaCrit.Sts2.Core.Models.Afflictions.Bound)
@@ -229,8 +228,7 @@ public sealed partial class Observation
                     var (pd, pb, hits) = Preview(card, f);
                     k.Pb = pb; k.Hits = Math.Max(0, hits);
                     k.PdFromDamageVar = card.DynamicVars.ContainsKey("Damage") || card.DynamicVars.ContainsKey("CalculatedDamage");
-                    k.Recall = card is Recall or Wrest or Uproot
-                        ? foes.Select(x => x.GetPowerInstances<ImpaledPower>().Where(p => p.Applier == me.Creature).Sum(p => p.Arrows.Count)).DefaultIfEmpty(0).Max() : 0;
+                    k.Recall = 0;      // 本地移植（v0.111.1）：召回、拧下、连根拔起与扎穿不存在
                     // 自己的伤害只算打敌人的牌：烧伤、毒素、凋萎等状态与诅咒的 Damage 是回合末打自己的（能打出的毒素原来被算成对敌人的伤害）
                     k.Pd = card.TargetType is TargetType.AnyEnemy or TargetType.AllEnemies or TargetType.RandomEnemy || card is MadScience ? pd : -1;
                     if (pd > 0 && k.Pd < 0) conditions = true;
@@ -744,7 +742,7 @@ public sealed partial class Observation
                 foreach (var l in ls) n += l.ModifyDamageAdditive(f, n, props, dealer, c, null);
                 foreach (var l in ls)
                     n *= l is SlowPower sp && sp.Owner == f && props.IsPoweredAttack() ? 1m + 0.1m * ((decimal)slowS + extra) : l.ModifyDamageMultiplicative(f, n, props, dealer, c, null);
-                foreach (var l in ls) n *= l.ModifyDamageMultiplicativeLate(f, n, props, dealer, c, null);
+                // 本地移植（v0.111.1）：v0.111 没有晚乘法（ModifyDamageMultiplicativeLate），删去
                 foreach (var l in ls) { var x = l.ModifyDamageCap(f, props, dealer, c, null); if (n > x) n = x; }
                 return MathF.Floor((float)Math.Max(0m, n));
             }
@@ -777,7 +775,7 @@ public sealed partial class Observation
         if (f.HasPower<SlowPower>() || f.HasPower<SkittishPower>()) return true;
         foreach (var pw in me.Creature.Powers)
             if (pw is RingingPower or OneTwoPunchPower or PhantomBladesPower or LethalityPower or VoidFormPower or TenderPower
-                or InfernoPower or JuggernautPower or ViolentChordPower or ExplosiveArrowsPower) return true;
+                or InfernoPower or JuggernautPower) return true;      // 本地移植（v0.111.1）：暴力和弦、爆炸箭矢不存在
         bool charon = false, skull = false;
         foreach (var r in me.Relics) { if (r is CharonsAshes) charon = true; else if (r is RedSkull) skull = true; }
         int maul = 0, nH = -1;
@@ -809,7 +807,7 @@ public sealed partial class Observation
     /// <summary>打出后给自己加力量（本回合生效）的牌，数值 StrengthPower（G76、G69）。疯狂科学专长另判。</summary>
     static readonly HashSet<Type> StrCards29 = new()
     {
-        typeof(Inflame), typeof(FeedingFrenzy), typeof(SetupStrike), typeof(Brand), typeof(BulkUp), typeof(Prowess), typeof(MegaCrit.Sts2.Core.Models.Cards.Strength), typeof(FightMe),
+        typeof(Inflame), typeof(FeedingFrenzy), typeof(SetupStrike), typeof(Brand), typeof(BulkUp), typeof(Prowess), typeof(FightMe),      // 本地移植（v0.111.1）：塔罗“力量”（Cards.Strength）不存在
     };
 
     /// <summary>虚空形态本回合还剩几张免费（层数 − 内部数据 cardsPlayedThisTurn，不小于 0）；没有为 0。</summary>

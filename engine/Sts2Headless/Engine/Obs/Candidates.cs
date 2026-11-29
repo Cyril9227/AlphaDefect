@@ -263,8 +263,8 @@ public sealed partial class Observation
                 }
                 // v0.113.0 修正（F113）：打出倒吊人（塔罗）、喝龙涎香会挂上额外回合（ExtraTurnPower），这回合结束后敌人不行动：候选 10 不算任何敌人的攻击
                 // （手牌、能力的回合结束自伤照算）；倒吊人自己失去的生命另加（Unblockable | Unpowered | Move，经掉血钩子）
-                bool extraNext = F113 && ((ch.Kind == ActionKind.PlayCard && ch.A is MegaCrit.Sts2.Core.Models.Cards.TheHangedMan)
-                                          || (ch.Kind == ActionKind.UsePotion && ch.A is MegaCrit.Sts2.Core.Models.Potions.Ambergris));
+                // 本地移植（v0.111.1）：倒吊人（塔罗，v0.113 内容）不存在，只剩龙涎香
+                bool extraNext = F113 && (ch.Kind == ActionKind.UsePotion && ch.A is MegaCrit.Sts2.Core.Models.Potions.Ambergris);
                 if (extraNext) skip = me.Creature.CombatState!.Creatures.Where(c => !c.IsPlayer && c.Side != me.Creature.Side && c.IsAlive).ToList();
                 // v0.113.0 修正（F113）：打出的是回合末在手里才生效的牌（召唤之引、毒素），打出后它离手，它那一段回合末自伤不再算
                 var gone = F113 && ch.Kind == ActionKind.PlayCard && ch.A is CardModel gc && gc.HasTurnEndInHandEffect ? gc : null;
@@ -274,7 +274,7 @@ public sealed partial class Observation
                 c10 = lossFn(c8 + c9, skip, ostyEx, handEx, mod, gone, fx);
                 // 格式 22：这一步自己掉的血（放血、御血术等）也算在“做完这一步就结束回合”的掉血里
                 if (V22) c10 += selfLoss;
-                if (extraNext && ch.A is MegaCrit.Sts2.Core.Models.Cards.TheHangedMan hm && !(V22 && selfLoss > 0)) c10 += CardSelfHpLoss(me, hm);
+                // 本地移植（v0.111.1）：倒吊人自己失去的生命一项删去（牌不存在）
                 // 格式 20：这回合结束会被贪食者的流沙吞掉时记为当前全部生命；这一下打死贪食者、或打出仓皇逃脱（流沙计数 +1）的除外
                 // （格式 23：这一步之后毒得死贪食者的也除外，毒在流沙之前结算）
                 if (_devourer != null && !(skip?.Any(x => ReferenceEquals(x, _devourer)) ?? false)

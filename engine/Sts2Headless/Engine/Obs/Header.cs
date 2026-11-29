@@ -64,7 +64,7 @@ public sealed partial class Observation
                 // F113 第四轮：回合末在手里生效的牌（悔恨、凋萎、召唤之引等）结算后一律进弃牌堆或消耗（CombatManager.ResolveTurnEndCardEffects，早于 ShouldFlush），保留挡不住
                 int stay = pcsN.Hand.Cards.Count(c => !Kw(c).Contains(CardKeyword.Ethereal) && (!flush || RetainThisTurn(c)) && !(F113 && c.HasTurnEndInHandEffect));
                 int back = CombatManager.Instance.History.CardPlaysFinished.Count(e => e.HappenedThisTurn(ccs)
-                    && (e.CardPlay.Card is MegaCrit.Sts2.Core.Models.Cards.ThrummingHatchet or MegaCrit.Sts2.Core.Models.Cards.Bolas || ((V24 || F113) && e.CardPlay.Card is MegaCrit.Sts2.Core.Models.Cards.Bounce))
+                    && (e.CardPlay.Card is MegaCrit.Sts2.Core.Models.Cards.ThrummingHatchet or MegaCrit.Sts2.Core.Models.Cards.Bolas)      // 本地移植（v0.111.1）：弹跳（Bounce）不存在，删去
                     && !pcsN.Hand.Cards.Contains(e.CardPlay.Card));
                 // v0.113.0 修正（F113）：倦怠、神话形态在下回合抽牌前往手里塞悲伤、塔罗（BeforeHandDraw），同样占下回合的手牌空位。
                 // 第三轮补上同样在抽牌前往手里加牌的能力（每回合都生效的；只管第 1 回合的遗物与下回合无关）：无尽刀刃的小刀、创意 AI、虚空呼唤、
@@ -73,9 +73,8 @@ public sealed partial class Observation
                 if (F113)
                     foreach (var pw in me.Creature.Powers)
                     {
-                        if (pw is MegaCrit.Sts2.Core.Models.Powers.EnnuiPower) pre += pw.DynamicVars.Cards.IntValue;
-                        else if (pw is MegaCrit.Sts2.Core.Models.Powers.MythicFormPower) pre += pw.Amount;
-                        else if (pw is MegaCrit.Sts2.Core.Models.Powers.InfiniteBladesPower or MegaCrit.Sts2.Core.Models.Powers.CreativeAiPower
+                        // 本地移植（v0.111.1）：倦怠、神话形态（EnnuiPower、MythicFormPower，v0.113 内容）不存在，两项删去
+                        if (pw is MegaCrit.Sts2.Core.Models.Powers.InfiniteBladesPower or MegaCrit.Sts2.Core.Models.Powers.CreativeAiPower
                                  or MegaCrit.Sts2.Core.Models.Powers.CallOfTheVoidPower or MegaCrit.Sts2.Core.Models.Powers.HelloWorldPower
                                  or MegaCrit.Sts2.Core.Models.Powers.SentryModePower or MegaCrit.Sts2.Core.Models.Powers.NightmarePower
                                  or MegaCrit.Sts2.Core.Models.Powers.SpectrumShiftPower) pre += Math.Max(0, pw.Amount);

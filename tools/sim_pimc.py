@@ -31,7 +31,7 @@ from pathlib import Path
 
 import numpy as np
 
-REPO = Path(__file__).resolve().parents[1]
+REPO = Path(__file__).resolve().parents[2]      # LOCAL: repository root (this file is in game-v0.111.1/tools/)
 sys.path.insert(0, str(REPO / "python"))
 
 from sts2env.env import EngineError  # noqa: E402

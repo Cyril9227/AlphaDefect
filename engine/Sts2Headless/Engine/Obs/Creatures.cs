@@ -77,9 +77,7 @@ public sealed partial class Observation
             // 格式 22：灾厄 12 敌方回合结束时会不会被灾厄处决，13 离处决还差多少血（见 DoomInfo）
             if ((V22 || V24) && pw is MegaCrit.Sts2.Core.Models.Powers.DoomPower)      // 格式 24 也有（塔罗“死亡”）
                 (_f[12], _f[13]) = DoomInfo(c, pw.Amount, ally);
-            // 格式 24：扎穿 12 扎着几支箭，13 全部拔出还要打几段有力攻击（见 ImpaledInfo）
-            if (V24 && pw is MegaCrit.Sts2.Core.Models.Powers.ImpaledPower imp)
-                (_f[12], _f[13]) = ImpaledInfo(imp);
+            // 格式 24：扎穿 12 扎着几支箭，13 全部拔出还要打几段有力攻击。本地移植（v0.111.1）：扎穿（ImpaledPower）不存在，删去
             // 格式 29（G44）：回声形态 22 本回合还剩几次翻倍（见 EchoLeft29）
             if (V29 && pw is MegaCrit.Sts2.Core.Models.Powers.EchoFormPower) _y[0] = EchoLeft29(pw);
             // 格式 22：我方的宠物（奥斯提）的能力放在我方区域（原来只有玩家自己的能力在我方区域，奥斯提的被当成敌方的）；v0.113.0 修正（F113）所有格式同（瓦皮、异鸟宝宝、小异鸟、佩尔的士兵）
@@ -180,6 +178,13 @@ public sealed partial class Observation
         var get = GameCompat.Getter(typeof(T), name, "招式给的力量、格挡（MoveGains）");
         if (get == null) { Console.Error.WriteLine($"MoveGains：{typeof(T).Name} 没有属性 {name}，这一项填 0"); return _ => 0; }
         return m => Convert.ToSingle(get.Invoke(m, null));
+    }
+    /// <summary>本地移植（v0.111.1）：同 Prop，但数值在（可能是私有、常量的）字段里。</summary>
+    static Func<MonsterModel, float> FieldNum<T>(string name)
+    {
+        var f = GameCompat.Field(typeof(T), name, "招式给的力量、格挡（MoveGains，v0.111 的字段名）");
+        if (f == null) { Console.Error.WriteLine($"MoveGains：{typeof(T).Name} 没有字段 {name}，这一项填 0"); return _ => 0; }
+        return m => Convert.ToSingle(f.GetValue(f.IsStatic ? null : m));
     }
     static Func<MonsterModel, float> Num(float v) => _ => v;
     static readonly Func<MonsterModel, float> None = _ => 0;

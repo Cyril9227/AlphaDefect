@@ -203,12 +203,8 @@ public sealed partial class Observation
     static bool PlayedKi(MegaCrit.Sts2.Core.Entities.Players.Player p) => Played(p, 2);
     static bool Played(MegaCrit.Sts2.Core.Entities.Players.Player p, int k)
     {
-        static bool Ask(MegaCrit.Sts2.Core.Entities.Players.Player p, int k) => k switch
-        {
-            0 => MegaCrit.Sts2.Core.Commands.MelodyCmd.PlayedWahThisTurn(p),
-            1 => MegaCrit.Sts2.Core.Commands.MelodyCmd.PlayedChoThisTurn(p),
-            _ => MegaCrit.Sts2.Core.Commands.MelodyCmd.PlayedKiThisTurn(p),
-        };
+        // 本地移植（v0.111.1）：没有 MelodyCmd 与哇 / 啾 / 叽标签（v0.113 的 Fool 内容），本回合不可能打出过旋律牌，恒为 false
+        static bool Ask(MegaCrit.Sts2.Core.Entities.Players.Player p, int k) => false;
         var m = Memo;
         if (m == null) return Ask(p, k);
         if (!ReferenceEquals(m.MelodyOf, p)) { m.MelodyOf = p; m.Melody[0] = m.Melody[1] = m.Melody[2] = null; }

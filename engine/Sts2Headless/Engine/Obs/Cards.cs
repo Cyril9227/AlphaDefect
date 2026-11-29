@@ -56,6 +56,8 @@ public sealed partial class Observation
                 else if (name is "CalculationBase" or "CalculationExtra") { }
                 else if (name.StartsWith("Calculated") == pass && other < 2) _f[7 + other++] = V29 ? CardVar29(c, v, pass, inHand) : pass && inHand ? (float)v.PreviewValue : (float)v.BaseValue;
             }
+        // 本地移植（v0.111.1，2026-11-30 预测列核查）：卡牌 7–8 补出 v0.113.1 卡面上才有的数值，与 v0.113.1 引擎在 v0.113.1 上编码的相同（LegacyVars）
+        LegacyVars(c, inHand);
         // 格式 29（G55）：奥斯提出手的牌在奥斯提不在时打不出伤害，手牌外的 16 也记 0（手牌的预览已经是 0）
         bool ostyGone29 = false;
         if (V29 && pd < 0 && CombatManager.Instance.IsInProgress)
@@ -166,7 +168,8 @@ public sealed partial class Observation
         // 记一条 CARDMOD:RETURN_NEXT_TURN，所属记录为这张牌；19 为 1（训练端按它找出这类记录，乘清零的门控）
         try
         {
-            if ((c is MegaCrit.Sts2.Core.Models.Cards.ThrummingHatchet or MegaCrit.Sts2.Core.Models.Cards.Bolas || ((V24 || F113) && c is MegaCrit.Sts2.Core.Models.Cards.Bounce)) && CombatManager.Instance.IsInProgress
+            // 本地移植（v0.111.1）：弹跳（Bounce，Fool 的牌）不存在，那一项删去
+            if ((c is MegaCrit.Sts2.Core.Models.Cards.ThrummingHatchet or MegaCrit.Sts2.Core.Models.Cards.Bolas) && CombatManager.Instance.IsInProgress
                 && c.Owner?.Creature?.CombatState is { } ccs
                 && CombatManager.Instance.History.CardPlaysFinished.Any(e => e.HappenedThisTurn(ccs) && e.CardPlay.Card == c))
             { Begin(); _f[19] = 1; Emit(null, TokenKind.Power, Vocab.Id("CARDMOD:RETURN_NEXT_TURN"), zone, cardTok, 0); }
@@ -243,6 +246,9 @@ public sealed partial class Observation
                 // 折射两个都有（Repeat 是别的数值，两者恰都为 2）
                 else if (name == "HitCount") hits = Math.Max(0, (float)v.PreviewValue);
             }
+            // 本地移植（v0.111.1）：v0.111 没有 HitCountVar。v0.113 里带 HitCount 的 20 张旧牌在 v0.111 上段数来自 Repeat（11 张，加折射）或写死在 OnPlay（8 张），
+            // 这里按 v0.113.1 的 HitCount 补出同样的段数（所有格式都补，同上面读 "HitCount"），v0.113.1 引擎在 v0.113.1 上看到的段数与这里相同。见 LegacyHitCount
+            if (LegacyHitCount(c) is float lhc) hits = lhc;
             // 版本 15：疯狂科学只有攻击型造成伤害（暴力附加效果打 3 段）、只有技能型获得格挡（卡面的伤害、格挡数值两种都有）
             if (c is MegaCrit.Sts2.Core.Models.Cards.MadScience ms)
             {
@@ -262,16 +268,14 @@ public sealed partial class Observation
             // 格式 24：射击牌没有可用的箭时整张牌不生效（ArrowCmd.ShootArrowAtTarget 不执行攻击，牌照样打出、花能量），卡面预览照样显示伤害
             if ((V24 || F113) && dmg >= 0 && ShootDisabled(c)) dmg = 0;     // F113：别的角色拿到 Fool 的射击牌（多彩哲学家等）同样
             // 格式 24：钉住只对被扎穿的目标造成伤害（Nail.OnPlay 先判 ArrowCmd.CreatureIsImpaledByArrow），有目标时按目标判断
-            if ((V24 || F113) && dmg >= 0 && c is MegaCrit.Sts2.Core.Models.Cards.Nail && target != null && !NailHits(target)) dmg = 0;
+            // 本地移植（v0.111.1）：钉住（Nail）不存在，删去
             // v0.113.0 修正（F113）：拆卸只在目标有易伤时打 HitCount 段（Dismantle.OnPlay；db6c272 读 HitCount 之后恒按 2 段），
             // 怨恨只在本回合掉过血时打 HitCount 段（Spite.OnPlay，LostHpThisTurn），否则 1 段（1 段时拇指夹不加）
             if (F113 && dmg >= 0 && c is MegaCrit.Sts2.Core.Models.Cards.Dismantle && target != null && !target.HasPower<MegaCrit.Sts2.Core.Models.Powers.VulnerablePower>()) hits = Math.Min(hits, 1);
             if (F113 && dmg >= 0 && c is MegaCrit.Sts2.Core.Models.Cards.Spite && c.Owner?.Creature is { } spo && !LostHpThisTurn(spo)) hits = Math.Min(hits, 1);
             if (V20 && dmg >= 0) hits = XHits(c, hits);
             // v0.113.0 修正（F113）：哇 爆破本回合已打出过啾或叽时打两段（WahBlast.OnPlay：WithHitCount(HitsTwice ? 2 : 1)，卡面没有段数数值；出牌时再过 ModifyAttackHitCount）
-            if (F113 && dmg >= 0 && c is MegaCrit.Sts2.Core.Models.Cards.WahBlast && c.Owner is { } wbo
-                && (PlayedCho(wbo) || PlayedKi(wbo)))
-                hits = ModHits(c, 2);
+            // 本地移植（v0.111.1）：哇 爆破（WahBlast，Fool 的牌）不存在，删去
             if (V22 && dmg >= 0) hits = IroncladCounts(c, c.Owner, hits).hits;      // 格式 22：恶魔之焰的段数 = 消耗的张数
             // 格式 20：取整同界面（DynamicVar 显示 (int)PreviewValue）与实际结算（Creature.LoseHpInternal、GainBlockInternal 都截掉小数），虚弱的 13.5 实际是 13
             // v0.113.0 修正第六轮（F113）：格式 19（故障机器人）也取整。原来只有格式 20 起取整，脆弱下防御记成 3.75、实际 3（GainBlockInternal 的 (int)），
@@ -280,6 +284,61 @@ public sealed partial class Observation
         }
         catch { ok = false; }
         return (dmg, block, hits);
+    }
+
+    /// <summary>
+    /// 本地移植（game-v0.111.1，游戏 v0.111.1）：v0.113.0 给 20 张旧牌加了 HitCountVar（键 "HitCount"，引擎所有格式都读），v0.111 上它们的段数在：
+    /// RepeatVar（"Repeat"：天界之力、燃烧、灭绝、来打我、黏液弹、啄、弹射、七星、君王之刃、怨恨、回旋剑，折射另有 Repeat = 2）——取 Repeat 的预览值；
+    /// OnPlay 里写死 WithHitCount(2)（星脉冲、双重打击、匕首喷射、撕裂、重殴、痛打、喧哗、拆卸）——取 2（同 game-v0.111.0 引擎 XHits 的写死名单，加拆卸）。
+    /// v0.113 的 HitCountVar 预览值另过 Hook.ModifyAttackHitCount，只有拇指夹（v0.113 新遗物）实现它，v0.111 上没有，不影响。
+    /// 依据：catalog/v0.111.0 与 catalog/v0.113.1 的 vars 对比（v0.113.1 带 HitCount 且 v0.111.0 也有的 20 张牌，数值相同）。不在名单里的牌返回 null。
+    /// </summary>
+    static float? LegacyHitCount(CardModel c)
+    {
+        try
+        {
+            if (c.DynamicVars.TryGetValue("HitCount", out _)) return null;      // 游戏自己有 HitCount（v0.113+）时照上面的读法
+            switch (c)
+            {
+                case MegaCrit.Sts2.Core.Models.Cards.CelestialMight or MegaCrit.Sts2.Core.Models.Cards.Conflagration or MegaCrit.Sts2.Core.Models.Cards.Exterminate
+                    or MegaCrit.Sts2.Core.Models.Cards.FightMe or MegaCrit.Sts2.Core.Models.Cards.GunkUp or MegaCrit.Sts2.Core.Models.Cards.Peck
+                    or MegaCrit.Sts2.Core.Models.Cards.Ricochet or MegaCrit.Sts2.Core.Models.Cards.SevenStars or MegaCrit.Sts2.Core.Models.Cards.SovereignBlade
+                    or MegaCrit.Sts2.Core.Models.Cards.Spite or MegaCrit.Sts2.Core.Models.Cards.SwordBoomerang or MegaCrit.Sts2.Core.Models.Cards.Refract:
+                    return c.DynamicVars.TryGetValue("Repeat", out var r) ? Math.Max(0, (float)r.PreviewValue) : null;
+                case MegaCrit.Sts2.Core.Models.Cards.AstralPulse or MegaCrit.Sts2.Core.Models.Cards.TwinStrike or MegaCrit.Sts2.Core.Models.Cards.DaggerSpray
+                    or MegaCrit.Sts2.Core.Models.Cards.RipAndTear or MegaCrit.Sts2.Core.Models.Cards.Maul or MegaCrit.Sts2.Core.Models.Cards.Thrash
+                    or MegaCrit.Sts2.Core.Models.Cards.Uproar or MegaCrit.Sts2.Core.Models.Cards.Dismantle:
+                    return 2;
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    /// <summary>
+    /// 本地移植（v0.111.1）：v0.113.0 给 8 张固定两段的牌加了 HitCountVar（键 "HitCount"，非计算型，排在 Damage 之后），给恶魔之焰加了
+    /// CalculatedHits（计算型，第一遍）。v0.111 上卡面没有这些数值，卡牌 7–8 少一项（重殴的 Increase 前移一格）。照 catalog/v0.113.1 的数值顺序补上：
+    /// 两段牌 7 为 2、原来的 7 移到 8；恶魔之焰手牌 7 为其余手牌张数（CalculatedHits = 0 + 1 × 张数 的界面预览），手牌外为 BaseValue 0（不变）。
+    /// 用 Repeat 记段数的 12 张牌 Repeat 与 HitCount 在同一位置、同一数值，不用补。卡面自己有这些数值（v0.113+）时不动。
+    /// </summary>
+    void LegacyVars(CardModel c, bool inHand)
+    {
+        try
+        {
+            if (c.DynamicVars.ContainsKey("HitCount") || c.DynamicVars.ContainsKey("CalculatedHits")) return;
+            switch (c)
+            {
+                case MegaCrit.Sts2.Core.Models.Cards.AstralPulse or MegaCrit.Sts2.Core.Models.Cards.TwinStrike or MegaCrit.Sts2.Core.Models.Cards.DaggerSpray
+                    or MegaCrit.Sts2.Core.Models.Cards.RipAndTear or MegaCrit.Sts2.Core.Models.Cards.Maul or MegaCrit.Sts2.Core.Models.Cards.Thrash
+                    or MegaCrit.Sts2.Core.Models.Cards.Uproar or MegaCrit.Sts2.Core.Models.Cards.Dismantle:
+                    _f[8] = _f[7]; _f[7] = 2;
+                    break;
+                case MegaCrit.Sts2.Core.Models.Cards.FiendFire when inHand && c.Owner is { } o:
+                    _f[8] = _f[7]; _f[7] = OtherHand(c, o).Count;
+                    break;
+            }
+        }
+        catch { }
     }
 
     /// <summary>
@@ -308,9 +367,7 @@ public sealed partial class Observation
                     return H(x >= hd.DynamicVars.Energy.IntValue ? 2 * x : x);
                 case MegaCrit.Sts2.Core.Models.Cards.Volley or MegaCrit.Sts2.Core.Models.Cards.Skewer or MegaCrit.Sts2.Core.Models.Cards.Eradicate or MegaCrit.Sts2.Core.Models.Cards.Whirlwind:
                     return H(X(pcs.Energy));
-                // v0.113.0 修正（F113）：重复射击（Fool，X 费）射一支箭打 X 段（RepeatShot.OnPlay：ResolveEnergyXValue，WithHitCount(X)；X 为 0 时整张牌不执行，不射箭）
-                case MegaCrit.Sts2.Core.Models.Cards.RepeatShot when F113:
-                    return H(X(pcs.Energy));
+                // v0.113.0 修正（F113）：重复射击（Fool，X 费）射一支箭打 X 段。本地移植（v0.111.1）：重复射击不存在，删去
             }
         }
         catch { }

@@ -43,7 +43,7 @@ public sealed partial class Observation
             // 格式 20：8 本回合已触发（遗物自己记的“这回合已经用过”：小储君、君王石的 _usedThisTurn 等，每回合第一次花星、生成牌时触发）
             if (V20) _f[8] = UsedThisTurn(r) ? 1 : 0;
             // v0.113.0 修正（F113）：瓦皮的最大生命（30 或 60，看是“马上救”还是“谨慎”；计数 0 只是当前生命，战斗外看不到上限）
-            if (F113 && r is MegaCrit.Sts2.Core.Models.Relics.Wuppy wp) _f[9] = wp.MaxHp;
+            // 本地移植（v0.111.1）：瓦皮（Wuppy）不存在，删去
             // 格式 29（G03）：律动残余 22 从现在到下个玩家回合开始最多还会掉多少血（MaxHpLoss − 本回合已挨，V29Common.RemnantLeft）；战斗外、遗物失效时 0
             if (V29 && r is MegaCrit.Sts2.Core.Models.Relics.BeatingRemnant && zone == Zone.Ally && r.Owner is { PlayerCombatState: not null } ow
                 && CombatManager.Instance.IsInProgress && RemnantLeft(ow) is var left && float.IsFinite(left))

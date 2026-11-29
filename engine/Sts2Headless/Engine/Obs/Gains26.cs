@@ -14,6 +14,8 @@ namespace Sts2Headless;
 //   格式 26 的候选特征 12（这一步当场得到的能量）、13（这一步之后进手的牌数）；
 //   Fool 的自动打出（啾 副歌、塔罗“愚者”“恶魔”、失落鲁特琴）、重放时只有第一次吃到的加成（拉伸、瞄准、寂灭）、背包的免费出牌与叽 诗句要用的辅助函数。
 // 全部只读。
+// 本地移植（game-v0.111.1，游戏 v0.111.1）：Fool 的内容（箭矢、扎穿、旋律标签、塔罗、拉伸、瞄准、寂灭、免费出牌 FreeCardPower 等）在 v0.111 上都不存在。
+// 各函数保留，只对这些内容起作用的分支换成内容不存在时的结果；与 Fool 无关的能量、抽牌（候选 12–13）照原样。
 public sealed partial class Observation
 {
     // ---------- 跳过指定监听者重算（照 Hook.ModifyDamage / ModifyBlock 的顺序）。只用来求“某几个监听者贡献了多少”，结果取与全量重算的差 ----------
@@ -30,12 +32,13 @@ public sealed partial class Observation
         var dealer = c.Owner.Creature;
         foreach (var l in ls) n += l.ModifyDamageAdditive(t, n, props, dealer, c, null);
         foreach (var l in ls) n *= l.ModifyDamageMultiplicative(t, n, props, dealer, c, null);
-        foreach (var l in ls) n *= l.ModifyDamageMultiplicativeLate(t, n, props, dealer, c, null);
+        // 本地移植（v0.111.1）：v0.111 没有晚乘法（ModifyDamageMultiplicativeLate），删去
         foreach (var l in ls) { var x = l.ModifyDamageCap(t, props, dealer, c, null); if (n > x) n = x; }
         return MathF.Floor((float)Math.Max(0m, n));
     }
 
-    static bool IsAimLike(AbstractModel l) => l is AimPower or QuietusPower;
+    // 本地移植（v0.111.1）：瞄准、寂灭（AimPower、QuietusPower）不存在，恒为假
+    static bool IsAimLike(AbstractModel l) => false;
 
     /// <summary>
     /// 瞄准、寂灭只加在第一次箭攻击上（AimPower / QuietusPower.BeforeAttack 记下第一条 FromArrow 的有力攻击，AfterAttack 扣层数或移除）：
@@ -46,10 +49,12 @@ public sealed partial class Observation
         try
         {
             var me = c.Owner.Creature;
-            if (pd <= 0 || !(me.HasPower<AimPower>() || me.HasPower<QuietusPower>())) return pd;
+            return pd;      // 本地移植（v0.111.1）：没有瞄准、寂灭（原为 if (pd <= 0 || !(me.HasPower<AimPower>() || me.HasPower<QuietusPower>())) return pd;）
+#pragma warning disable CS0162
             float all = DmgRecalc(c, t, _ => false), ex = DmgRecalc(c, t, IsAimLike);
             if (all < 0 || ex < 0) return pd;
             return Math.Max(0, pd - (all - ex));
+#pragma warning restore CS0162
         }
         catch { return pd; }
     }
@@ -76,10 +81,7 @@ public sealed partial class Observation
     {
         try
         {
-            if (pb <= 0 || c is ChoKi || !c.Owner.Creature.HasPower<StretchPower>()) return pb;
-            float all = BlockRecalc(c, _ => false), ex = BlockRecalc(c, l => l is StretchPower);
-            if (all < 0 || ex < 0) return pb;
-            return Math.Max(0, pb - (all - ex));
+            return pb;      // 本地移植（v0.111.1）：拉伸（StretchPower）与啾 叽（ChoKi）不存在，重放时格挡不变
         }
         catch { return pb; }
     }
@@ -88,7 +90,8 @@ public sealed partial class Observation
     static float CardBlockTotal(CardModel c, float pb, int plays) =>
         plays <= 1 ? pb * plays * BlockGains(c) : BlockGains(c) * (pb + (plays - 1) * PbNoStretch(c, pb));
 
-    static bool IsFreePower(AbstractModel l) => l is FreeCardPower or FreeAttackPower or FreeSkillPower or FreePowerPower;
+    // 本地移植（v0.111.1）：FreeCardPower（v0.113 内容）不存在，那一项删去
+    static bool IsFreePower(AbstractModel l) => l is FreeAttackPower or FreeSkillPower or FreePowerPower;
 
     /// <summary>不算“免费出牌”时这张牌的费用（照 CardEnergyCost.GetWithModifiers：Local 之后过 TryModifyEnergyCostInCombat、再过 Late，Late 跳过 Free*Power）。X 费为 −1。</summary>
     static int CostNoFree(CardModel c)
@@ -113,7 +116,6 @@ public sealed partial class Observation
         foreach (var pw in me.Creature.Powers)
             n += pw switch
             {
-                FreeCardPower => pw.Amount,
                 FreeAttackPower when c.Type == CardType.Attack => pw.Amount,
                 FreeSkillPower when c.Type == CardType.Skill => pw.Amount,
                 FreePowerPower when c.Type == CardType.Power => pw.Amount,
@@ -122,9 +124,10 @@ public sealed partial class Observation
         return Math.Clamp(n, 0, 3);
     }
 
-    static bool IsMelody(CardModel c) { try { return c.Tags.Contains(CardTag.Wah) || c.Tags.Contains(CardTag.Cho) || c.Tags.Contains(CardTag.Ki); } catch { return false; } }
+    // 本地移植（v0.111.1）：没有哇 / 啾 / 叽标签，恒为假
+    static bool IsMelody(CardModel c) => false;
 
-    static readonly CardTag[] MelodyTags = { CardTag.Wah, CardTag.Cho, CardTag.Ki };
+    static readonly CardTag[] MelodyTags = { };      // 本地移植（v0.111.1）：原为哇、啾、叽三个标签
 
     /// <summary>这张牌打出后本回合第一次出现的旋律标签数（曲中意、失落鲁特琴：CardPlaysStarted 里本回合、自己开始的、带这个标签的恰好是这一张）。</summary>
     static int NewMelodyTags(Player me, CardModel c)
@@ -147,26 +150,15 @@ public sealed partial class Observation
     {
         try
         {
+            // 本地移植（v0.111.1）：没有箭位、射击牌、扎穿、召回 / 连根拔起 / 拧下，结果恒为 (0, 0, 0)。
+            // 照原来的顺序保留对 Preview 的两次调用（它们改写卡牌数值的预览值，后面的编码可能读到），口径与 v0.113.1 引擎对非 Fool 牌相同
             var pcs = me.PlayerCombatState!;
-            int plays = PlayCount(card, tgt), avail = pcs.AvailableArrowCount;
-            bool shoot = IsShoot(card);
-            int shots = shoot ? Math.Min(plays, avail) : 0;
-            if (tgt == null) return (0, 0, shots);
-            var imp = tgt.GetPowerInstances<ImpaledPower>().FirstOrDefault(p => p.Applier == me.Creature);
-            int n = imp?.Arrows.Count ?? 0, ctr = imp?.HitCounter ?? ImpaleHits, d = 0;
-            if (card is Recall or Uproot or Wrest) return (n, 0, 0);
-            if (card.Type != CardType.Attack) return (0, 0, shots);
+            int plays = PlayCount(card, tgt);
+            if (tgt == null) return (0, 0, 0);
+            if (card.Type != CardType.Attack) return (0, 0, 0);
             var (pd, _, h) = Preview(card, tgt);
             Preview(card, null);
-            if (pd < 0) return (0, 0, shots);
-            bool quietus = me.Creature.HasPower<QuietusPower>();
-            for (int r = 0; r < plays; r++)
-            {
-                if (shoot && r >= shots) continue;
-                for (int i = 0; i < (int)h && n > 0; i++) { if (--ctr <= 0) { ctr = ImpaleHits; n--; d++; } }
-                if (shoot && !(quietus && r == 0)) n++;
-            }
-            return (d, tgtDead ? n : 0, shots);
+            return (0, 0, 0);
         }
         catch { return (0, 0, 0); }
     }
@@ -258,38 +250,8 @@ public sealed partial class Observation
         int hd = 0; List<CardModel>? gone = null;
         try
         {
+            // 本地移植（v0.111.1）：啾 副歌、塔罗“愚者”“恶魔”、失落鲁特琴（LostLutePower）都不存在，没有自动打出的牌
             var pcs = me.PlayerCombatState!;
-            var others = pcs.Hand.Cards.Where(c => !ReferenceEquals(c, card)).ToList();
-            switch (card)
-            {
-                case ChoChorus:
-                    gone = others.Where(c => c.Tags.Contains(CardTag.Wah) || c.Tags.Contains(CardTag.Ki)).ToList();
-                    res.AddRange(gone); hd = -gone.Count;
-                    break;
-                case TheFool:
-                {
-                    int n = card.DynamicVars.Cards.IntValue;
-                    var ok = others.Where(c => !Kw(c).Contains(CardKeyword.Unplayable)).ToList();
-                    var bad = others.Where(c => Kw(c).Contains(CardKeyword.Unplayable)).ToList();
-                    hd = -Math.Min(n, others.Count);
-                    if (ok.Count <= n)
-                    {
-                        res.AddRange(ok); gone = new List<CardModel>(ok);
-                        if (n - ok.Count >= bad.Count) gone.AddRange(bad);
-                    }
-                    else if (ok.All(c => SameCard(c, ok[0]))) { res.AddRange(ok.Take(n)); gone = new List<CardModel>(res); }
-                    break;
-                }
-                case TheDevil:
-                    gone = others; hd = -others.Count;
-                    res.AddRange(KnownTop(pcs, others.Count));
-                    break;
-            }
-            if (me.Creature.GetPower<LostLutePower>() is { } lute && lute.Amount > 0 && IsMelody(card))
-            {
-                int k = NewMelodyTags(me, card) * lute.Amount;
-                if (k > 0 && card is not TheDevil) res.AddRange(KnownTop(pcs, k));
-            }
         }
         catch { }
         return (res, hd, gone);
@@ -300,21 +262,23 @@ public sealed partial class Observation
     /// <summary>无条件当场加能量的牌（OnPlay 顶层的 GainEnergy 用 Energy 数值）。别的带 Energy 数值的牌是下回合、扣能量或阈值，不算。</summary>
     static readonly HashSet<Type> EnergyCards = new()
     {
-        typeof(Adrenaline), typeof(Alignment), typeof(BigBang), typeof(Bloodletting), typeof(BorrowedTime), typeof(BrightestFlame), typeof(Encore),
-        typeof(Fuel), typeof(Joy), typeof(Luminesce), typeof(Neurosurge), typeof(Offering), typeof(Production), typeof(Supercritical),
-        typeof(Tactician), typeof(TheEmperor), typeof(TheSun), typeof(Turbo), typeof(Wisp),
+        // 本地移植（v0.111.1）：安可、喜悦、塔罗“皇帝”“太阳”（v0.113 内容）不存在，从名单删去
+        typeof(Adrenaline), typeof(Alignment), typeof(BigBang), typeof(Bloodletting), typeof(BorrowedTime), typeof(BrightestFlame),
+        typeof(Fuel), typeof(Luminesce), typeof(Neurosurge), typeof(Offering), typeof(Production), typeof(Supercritical),
+        typeof(Tactician), typeof(Turbo), typeof(Wisp),
     };
 
     /// <summary>无条件当场抽 Cards 张的牌（OnPlay 顶层的 Draw 用 Cards 数值）。</summary>
     static readonly HashSet<Type> DrawCards = new()
     {
         typeof(Acrobatics), typeof(Adrenaline), typeof(Backflip), typeof(BattleTrance), typeof(BigBang), typeof(BrightestFlame), typeof(BurningPact),
-        typeof(Constellation), typeof(Coolheaded), typeof(DecisionsDecisions), typeof(DeepStretch), typeof(DrumOfBattle), typeof(Encore),
-        typeof(Expertise), typeof(Finesse), typeof(FlashOfSteel), typeof(Glimmer), typeof(Glow), typeof(Joy), typeof(MasterOfStrategy), typeof(MinionStrike),
+        // 本地移植（v0.111.1）：深度拉伸、安可、喜悦、翻找、塔罗“隐者”“女祭司”“太阳”、哇 啾 叽（v0.113 内容）不存在，从名单删去
+        typeof(Constellation), typeof(Coolheaded), typeof(DecisionsDecisions), typeof(DrumOfBattle),
+        typeof(Expertise), typeof(Finesse), typeof(FlashOfSteel), typeof(Glimmer), typeof(Glow), typeof(MasterOfStrategy), typeof(MinionStrike),
         typeof(Modded), typeof(Neurosurge), typeof(Offering), typeof(Overclock), typeof(Parse), typeof(PhotonCut), typeof(PommelStrike), typeof(Prepared),
-        typeof(Prophesize), typeof(Reboot), typeof(Reflex), typeof(RocketPunch), typeof(Rummage), typeof(Scourge), typeof(Scrape), typeof(ShrugItOff),
-        typeof(Skim), typeof(Slimed), typeof(Soul), typeof(SpoilsOfBattle), typeof(SweepingBeam), typeof(TheHermit), typeof(TheHighPriestess), typeof(TheSun),
-        typeof(ThinkingAhead), typeof(WahChoKi),
+        typeof(Prophesize), typeof(Reboot), typeof(Reflex), typeof(RocketPunch), typeof(Scourge), typeof(Scrape), typeof(ShrugItOff),
+        typeof(Skim), typeof(Slimed), typeof(Soul), typeof(SpoilsOfBattle), typeof(SweepingBeam),
+        typeof(ThinkingAhead),
     };
 
     /// <summary>
@@ -336,8 +300,7 @@ public sealed partial class Observation
             int plays = PlayCount(c, tgt);
             float Var(string name) => c.DynamicVars.TryGetValue(name, out var v) ? (float)v.BaseValue : 0;
             bool tgtDead = tgt != null && killed != null && killed.Contains(tgt);
-            bool arrowed = tgt != null && NailHits(tgt);
-            bool mine = tgt != null && tgt.GetPowerInstances<ImpaledPower>().Any(p => p.Applier == me.Creature && p.Arrows.Count > 0);
+            // 本地移植（v0.111.1）：没有扎穿（ImpaledPower），arrowed、mine 恒为假；用到它们的牌（持弓猛击、叽 跳跃、拧下）也都不存在，一并删去
             if (EnergyCards.Contains(c.GetType())) en += Var("Energy") * plays;
             if (DrawCards.Contains(c.GetType())) cards += Var("Cards") * plays;
             switch (c)
@@ -349,38 +312,20 @@ public sealed partial class Observation
                     en += left * (MathF.Pow(2, plays) - 1);
                     break;
                 }
-                case BowSmack when arrowed: en += Var("Energy") * plays; break;
                 case Sunder when tgtDead: en += Var("Energy"); break;
                 case Restlessness when pcs.Hand.Cards.Count == 1: en += Var("Energy"); cards += Var("Cards"); break;
                 case ForgottenRitual when CombatManager.Instance.History.Entries.OfType<MegaCrit.Sts2.Core.Combat.History.Entries.CardExhaustedEntry>()
                                              .Any(e => e.HappenedThisTurn(me.Creature.CombatState!)):
                     en += Var("Energy"); break;
-                case CompileDriver or SteadyCadence:
+                case CompileDriver:      // 本地移植（v0.111.1）：平稳韵律（SteadyCadence）不存在
                     if (c.DynamicVars.TryGetValue("CalculatedCards", out var cc) && cc is CalculatedVar cv) cards += (float)cv.Calculate(tgt) * plays;
                     break;
                 case DaggerThrow or EscapePlan: cards += plays; break;
-                case KiHop when arrowed: cards += Var("Cards") * plays; break;
-                case Wrest when mine: cards += Var("Cards"); break;
-                case KiChant when pcs.DrawPile.Cards.Count + pcs.DiscardPile.Cards.Count > 0: cards += 1; break;
-                case Florescence or BlotOutTheSky: cards += 1; break;
-                case BrightenUp: cards += Var("Sadness") + Var("Joy"); break;
-                // 往手里塞悲伤（AddGeneratedCardsToCombat 到手牌）：说笑、哀伤打击 Cards 张，刻薄、翻找 1 张（翻找另抽 Cards 张，在 DrawCards 里）；
-                // 悲痛一击最后一次打出后整张变成悲伤回手（GetResultLocationForCardPlay 改成手牌）；凝神从抽牌堆选一张射击牌进手
-                case Jest or SorrowfulStrike: cards += Var("Cards") * plays; break;
-                case Vitriol or Rummage: cards += plays; break;
-                case MourningBlow: cards += 1; break;
-                case LockedIn when pcs.DrawPile.Cards.Any(IsShoot): cards += 1; break;
+                // 本地移植（v0.111.1）：叽 跳跃、拧下、叽 唱诵、怒放、遮天蔽日、活跃气氛、说笑、哀伤打击、刻薄、翻找、悲痛一击、凝神（Fool 的牌）不存在，删去
             }
-            // 拔箭与射箭
-            var (rh, rd, shots) = c.Type == CardType.Attack || c is Recall or Uproot or Wrest ? ArrowsOut(c, tgt, me, tgtDead) : (0, 0, 0);
-            if (c is EpicRetrieval) en += Var("Energy") * (rh + rd);      // 目标被打死时拔出的箭，来源也是这张牌（ImpaledPower.AfterDeath）
-            if (rh + rd > 0 && me.Creature.GetPower<YahPower>() is { } yah && !InternalFlag(yah, "triggeredThisTurn")) en += yah.Amount;
-            int after = pcs.AvailableArrowCount - shots + rh + rd;
-            if (shots > 0) cards += pcs.DiscardPile.Cards.Count(x => x is WhistlingArrows);
-            if (c is TrickShot && pcs.AvailableArrowCount >= 1) cards += 1;      // 回手看打出前（OnPlayWrapper 在 OnPlay 之前定结算位置）
-            if (c is ArrowStab && after >= 1 && pcs.DiscardPile.Cards.Any(IsShoot)) cards += 1;
-            // 曲中意
-            if (IsMelody(c) && me.Creature.GetPower<MotifPower>() is { } motif) cards += motif.Amount * NewMelodyTags(me, c);
+            // 拔箭与射箭。本地移植（v0.111.1）：没有箭，ArrowsOut 恒为 (0, 0, 0)（攻击牌照旧调用一次，保留它对 Preview 的调用）；
+            // 取箭神技、呀！、呼哨箭矢、花样射击、箭矢戳击、曲中意（v0.113 内容）不存在，删去
+            if (c.Type == CardType.Attack) ArrowsOut(c, tgt, me, tgtDead);
         }
         catch { }
         return (en, cards);

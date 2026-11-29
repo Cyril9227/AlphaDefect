@@ -10,7 +10,7 @@ Cli.Run(args);
 
 static class Cli
 {
-    static readonly string[] Chars = { "IRONCLAD", "SILENT", "DEFECT", "REGENT", "NECROBINDER", "FOOL" };   // v0.113.0 加了第六个角色 FOOL
+    static readonly string[] Chars = { "IRONCLAD", "SILENT", "DEFECT", "REGENT", "NECROBINDER" };   // 本地移植（v0.111.1）：没有第六个角色 FOOL（v0.113.0 才加）
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     public static void Run(string[] args)

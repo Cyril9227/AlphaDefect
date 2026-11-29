@@ -210,6 +210,14 @@ class Obs:
         return int(self.header[16]), int(self.header[17])
 
 
+def _pad_features(values: np.ndarray, width: int) -> np.ndarray:
+    if values.shape[1] >= width:
+        return values
+    padded = np.zeros((len(values), width), dtype=values.dtype)
+    padded[:, :values.shape[1]] = values
+    return padded
+
+
 def parse(buf: bytes) -> Obs:
     ver = int(np.frombuffer(buf, dtype=np.int32, count=1)[0])
     if ver not in COMPAT_VERSIONS:
@@ -227,15 +235,11 @@ def parse(buf: bytes) -> Obs:
 
     tok_ints = take(np.int32, n * TOK_INTS, (n, TOK_INTS))
     ntf = tok_feats_n(ver)
-    tok_feats = take(np.float32, n * ntf, (n, ntf))
-    if ntf < TOK_FEATS:         # 旧版本的帧：新加的记录特征补 0
-        tok_feats = np.pad(tok_feats, ((0, 0), (0, TOK_FEATS - ntf)))
+    tok_feats = _pad_features(take(np.float32, n * ntf, (n, ntf)), TOK_FEATS)
     tok_priv = take(np.float32, n * TOK_PRIV, (n, TOK_PRIV))
     cand_ints = take(np.int32, m * CAND_INTS, (m, CAND_INTS))
     ncf = CAND_FEATS if ver >= 29 else CAND_FEATS_V28 if ver >= 26 else CAND_FEATS_V25 if ver >= 19 else CAND_FEATS_V18
-    cand_feats = take(np.float32, m * ncf, (m, ncf))
-    if ncf < CAND_FEATS:        # 旧版本的帧：新加的候选特征补 0
-        cand_feats = np.pad(cand_feats, ((0, 0), (0, CAND_FEATS - ncf)))
+    cand_feats = _pad_features(take(np.float32, m * ncf, (m, ncf)), CAND_FEATS)
     label_len = int(np.frombuffer(buf, dtype=np.int32, count=1, offset=off)[0])
     off += 4
     labels = json.loads(buf[off:off + label_len].decode("utf-8")) if label_len else []

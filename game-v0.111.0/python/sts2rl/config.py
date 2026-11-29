@@ -110,6 +110,14 @@ class TrainConfig:
     collate_workers: int = 1        # 学习时组批的线程数（2026-10-28，决策记录 158）：去掉主机同步后学习快了，单线程组批跟不上，主线程每批等约 1.2 秒
     target_kl: float = 0.02         # 一遍训练后近似 KL 超过 1.5 倍此值就停止本轮更新
     max_policy_lag: int = 3         # 轨迹的策略版本比当前落后超过这个数就丢弃
+    # Grouped Act-3 boss practice. Zero keeps the existing PPO behavior.
+    grpo_group_size: int = 0
+    grpo_practice_fraction: float = 1.0
+    grpo_return_std_floor: float = 0.0
+    grpo_length_normalize: bool = True
+    grpo_gae_mix: float = 0.0
+    grpo_policy_as_run: bool = False
+    act3_boss_practice: bool = False
     # 主线 B 上 3 → 6（第 77,622 版起，决策记录 177，用户：第一幕只有约 84% 入训，要推到 95–99%）：改之前近 300 版各幕入训都只有约 79%，
     # 被排除的几乎全是 B 本机采集进程的步（本机送来的约 56% 入训，A 送来的 99%）。落后的步仍按采集时的旧对数概率算概率比并截断
     # （PPO 本来就这样处理离策略），学习端的速度不变。收到时落后几版的分布记在 lag_hist、run_lag_act
@@ -481,8 +489,8 @@ class TrainConfig:
     @staticmethod
     def from_args(argv: list[str] | None = None) -> "TrainConfig":
         cfg = TrainConfig()
-        p = argparse.ArgumentParser(description="战斗课程 + 整局 PPO（角色见 --character）")
-        p.add_argument("--config", help="JSON 配置文件（命令行参数优先）")
+        p = argparse.ArgumentParser(description="Combat practice and full-run PPO training")
+        p.add_argument("--config", help="JSON configuration file (command-line arguments take precedence)")
         for f in dataclasses.fields(TrainConfig):
             if f.name == "model":
                 continue

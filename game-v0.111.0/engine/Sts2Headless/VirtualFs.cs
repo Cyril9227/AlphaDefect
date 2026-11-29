@@ -6,8 +6,8 @@ namespace Sts2Headless;
 public static class VirtualFs
 {
     public static string ResDir => Path.Combine(GameAssemblies.Dir, "res");
-    public static string UserDir { get; } = Path.Combine(
-        System.Environment.GetFolderPath(System.Environment.SpecialFolder.UserProfile), ".local/share/sls2/user");
+    public static string UserDir { get; } = System.Environment.GetEnvironmentVariable("STS2_USER_DIR")
+        ?? Path.Combine(System.Environment.GetFolderPath(System.Environment.SpecialFolder.UserProfile), ".local/share/sls2/user");
 
     public static string Map(string path)
     {

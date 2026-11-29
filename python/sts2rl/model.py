@@ -20,7 +20,7 @@ import torch.nn.functional as F
 
 from . import features as _features
 from .content import content_table, legacy_content_names, remap_columns
-from sts2env.protocol import TokenKind, Zone
+from sts2env.protocol import ActionKind, TokenKind, Zone
 
 from .features import N_POOLS
 
@@ -100,6 +100,7 @@ class ModelConfig:
     # 打开后旧检查点照常载入、上线时输出不变。格式 28 及以前的帧这几列补 0
     obs_v29: bool = False
     fh_detach: bool = False     # 为真时读数头读 z 的 detach 副本（辅助损失不传回主干）
+    boss_potion_adapter: bool = False
 
 
 # 预知记录的编码数：类别（0–11）× 本类里的先后（0–3）；子类（稀有度、是否升级、房间类型等，0–31）另一张表。见 features.collate_ragged
@@ -152,6 +153,10 @@ class PolicyValueNet(nn.Module):
         self.phi_mlp = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, 1))
         # 局外决策的候选打分头与价值头（结构与战斗的相同，便于从旧检查点复制初始化）
         self.cand_mlp_m = nn.Sequential(nn.Linear(4 * d, 2 * d), nn.GELU(), nn.Linear(2 * d, 1))
+        if cfg.boss_potion_adapter:
+            self.boss_potion = nn.Sequential(nn.Linear(4 * d, 32), nn.GELU(), nn.Linear(32, 1))
+            nn.init.zeros_(self.boss_potion[-1].weight)
+            nn.init.zeros_(self.boss_potion[-1].bias)
         self.value_mlp_m = nn.Sequential(nn.Linear(2 * d, 2 * d), nn.GELU(), nn.Linear(2 * d, 1))
         # 本幕 Boss（及第二个 Boss）的嵌入，加到全局记录上（编码前，所有记录都能注意到）。清零初始化：
         # 刚加上时网络输出与没有它时完全一样，之后靠梯度慢慢学会按 Boss 调整
@@ -334,8 +339,8 @@ class PolicyValueNet(nn.Module):
         """按下标取行：fast 时用 index_select，否则用下标取值（两者结果相同，反向的实现不同）。"""
         return torch.index_select(t, 0, idx) if self.fast else t[idx]
 
-    def _encode(self, b: dict, rec: dict | None = None):
-        """rec：回灌第二遍要加的量（_recycle 的结果；None 为普通的一遍）。"""
+    def _embed_tokens(self, b: dict) -> torch.Tensor:
+        """Project per-token features shared by both passes of a recycled decision."""
         ti = b["tok_ints"]
         kind, ids, zone, _owner, aux = ti.unbind(-1)
         vs = self.cfg.vocab_size
@@ -389,8 +394,16 @@ class PolicyValueNet(nn.Module):
                                          + (self.shop_lin(b["glob_shop"]) if self.cfg.obs_v17 else 0)
                                          + (self.v18_lin(b["glob_v18"]) if self.cfg.obs_v18 else 0)
                                          + (self.v19_lin(b["glob_v19"]) if self.cfg.obs_v19 and b.get("glob_v19") is not None else 0)).to(e.dtype))
+        return e
+
+    def _encode(self, b: dict, rec: dict | None = None, token_embeddings: torch.Tensor | None = None):
+        # Each pass still computes its own encounter, power and move reductions before attention.
+        e = self._embed_tokens(b) if token_embeddings is None else token_embeddings
+        kind = b["tok_ints"][:, 0]
         if b.get("enc_src") is not None and b["enc_src"].numel():
-            es = b["enc_src"]; eid = ids[es].clamp(0, vs - 1); ef = b["tok_feats"][es]
+            es = b["enc_src"]
+            eid = b["tok_ints"][:, 1][es].clamp(0, self.cfg.vocab_size - 1)
+            ef = b["tok_feats"][es]
             e = e.index_add(0, b["enc_dst"], (self.enc_next(eid) * ef[:, 5:6] + self.enc_bag(eid) * ef[:, 4:5] + self.enc_seen(eid) * ef[:, 3:4]).to(e.dtype))
         d = e.shape[1]
         B, K = b["core_idx"].shape
@@ -431,13 +444,15 @@ class PolicyValueNet(nn.Module):
         # 地图决策有八十多个核心记录，只占样本的 3%，却会把整批的填充张量撑大好几倍（实测学习慢一倍多）
         no_pad = torch.zeros(B, N_POOLS, dtype=torch.bool, device=e.device)
         g = e.new_zeros(B, d); pos, val = [], []
-        for idx, kg in b["groups"]:
+        positions = b.get("core_positions")
+        for group, (idx, kg) in enumerate(b["groups"]):
             ci, cm = b["core_idx"][idx, :kg], b["core_mask"][idx, :kg]
             x = torch.cat([e[ci], pools[idx]], 1)
             pad = torch.cat([~cm, no_pad[idx]], 1)
             h = self.norm(self.encoder(x, src_key_padding_mask=pad))
             valid = (~pad).to(h.dtype)[..., None]
-            pos.append(ci[cm]); val.append(h[:, :kg][cm])
+            select = cm if positions is None else positions[group].unbind(0)
+            pos.append(ci[select]); val.append(h[:, :kg][select])
             # .to(g.dtype)：fp32 下是空操作；推理用 bf16 / fp16 自动混合精度时 h 是半精度、g 是 fp32，index_put 要求同类型
             g = g.index_put((idx,), ((h * valid).sum(1) / valid.sum(1).clamp(min=1)).to(g.dtype))
         val = torch.cat(val)
@@ -522,9 +537,14 @@ class PolicyValueNet(nn.Module):
         """同时给出每行的牌组打分对数几率：采集进程把局面视图和决策拼成一批，只跑一遍编码器。"""
         return self.forward_all(b)[:3]
 
-    # 2026-11-16（愚者决策记录第 26 条）：forward_all 保持换引擎前的写法，不调下面的 _encode_checked / _cand_logits / _value_in。
+    # 2026-11-16（愚者决策记录第 26 条）：forward_all 保持换引擎前的写法，不调下面的 _infer_policy / _cand_logits / _value_in。
     # 局面复制分支把它拆成这几个函数后，学习端 torch.compile（dynamic=True、打包注意力）编出的反向在主干最后一层 norm 上
     # 给出非有限梯度（同一批数据 12 个小批里 9 个；不编译时全部有限），训练每版六七成的梯度步被跳过。拆分只留给推理专用的 forward_infer。
+    def _potion_adjustment(self, b: dict, candidates: torch.Tensor) -> torch.Tensor:
+        eligible = b["act3_boss_combat"][b["cand_step"]] & (b["cand_ints"][:, 0] == ActionKind.USE_POTION)
+        adjustment = 2 * torch.tanh(self.boss_potion(candidates.detach()).squeeze(-1) / 2)
+        return torch.where(eligible, adjustment, torch.zeros_like(adjustment))
+
     def forward_all(self, b: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict]:
         """forward_phi 再加学习端要的附加输出（决策记录 261）：v_scalar 数值价值头、hl_logits 分类价值头、aux 战斗短程辅助头（没打开的不给）。"""
         if bool(b.get("attend", False)) != self.cfg.macro_attend:
@@ -557,6 +577,8 @@ class PolicyValueNet(nn.Module):
             fh = self.fh_pred(zc.detach() if self.cfg.fh_detach else zc)
             res = self.fh_res(fh.detach()).squeeze(-1)
             score = score + torch.where(cmac, torch.zeros_like(res), res).to(score.dtype)
+        if self.cfg.boss_potion_adapter:
+            score = score + self._potion_adjustment(b, zc).to(score.dtype)
         logits = score.new_full((B, b["width"]), float("-inf")).index_put((b["cand_step"], b["cand_slot"]), score)
         # 没有候选的行（已结束的对局）保留一个占位，避免整行为 -inf
         logits = torch.where((~b["has_cand"])[:, None] & (torch.arange(logits.shape[1], device=e.device) == 0), 0.0, logits)
@@ -597,13 +619,24 @@ class PolicyValueNet(nn.Module):
             extra["rcy_l1"] = rec["l1"]     # 第一遍的对数几率（学习端据此记“回灌改了多少”）
         return logits, value, self.phi_mlp(g).squeeze(-1), extra
 
+    def _infer_policy(self, b: dict) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if bool(b.get("attend", False)) != self.cfg.macro_attend:
+            raise RuntimeError(f"组批的局外注意力扩展（attend={b.get('attend', False)}）与网络配置 macro_attend={self.cfg.macro_attend} 不一致（决策记录 262）")
+        embeddings = self._embed_tokens(b)
+        rec = self._recycle(b, embeddings) if self.cfg.recycle else None
+        e, ctx, g = self._encode(b, rec, token_embeddings=embeddings)
+        logits, _ = self._cand_logits(b, e, ctx, g, None if rec is None else rec["cand"])
+        return logits, e, g
+
+    def policy_logits(self, b: dict) -> torch.Tensor:
+        """Score actions without evaluating the critic. Gradients follow the ordinary policy path."""
+        return self._infer_policy(b)[0]
+
     def forward_infer(self, b: dict) -> tuple[torch.Tensor, torch.Tensor]:
         """推理专用的前向（搜索、评测；2026-11-16，tools/pimc_infer.py）：只算策略对数几率与价值，与 forward 的这两项逐位相同。
         不算牌组打分、战斗辅助头这些只给学习端的输出；分类价值头只在 hl_beta 不为 0 时算（为 0 时 value + 0 ×（v_hl − value）就是 value）。
         hl_beta 是否为 0 由 infer_ready() 读一次记下（显卡上每次读要等显卡）；没调过 infer_ready 时照常算分类头。"""
-        rec = self._recycle(b) if self.cfg.recycle else None
-        e, ctx, g = self._encode_checked(b, rec)
-        logits, _ = self._cand_logits(b, e, ctx, g, None if rec is None else rec["cand"])
+        logits, e, g = self._infer_policy(b)
         x = self._value_in(b, e, g)
         value = _split(self.value_mlp, self.value_mlp_m, x, b["macro"])
         if self.cfg.value_hl and not getattr(self, "_hl_zero", False):
@@ -617,11 +650,6 @@ class PolicyValueNet(nn.Module):
         self._hl_zero = bool(not self.cfg.value_hl or float(self.hl_beta) == 0.0)
         return self
 
-    def _encode_checked(self, b: dict, rec: dict | None = None):
-        if bool(b.get("attend", False)) != self.cfg.macro_attend:
-            raise RuntimeError(f"组批的局外注意力扩展（attend={b.get('attend', False)}）与网络配置 macro_attend={self.cfg.macro_attend} 不一致（决策记录 262）")
-        return self._encode(b, rec)
-
     def _cand_v29(self, b: dict, act: torch.Tensor):
         """格式 29 的候选新列 14–19（ModelConfig.obs_v29）：战斗内、战斗外各一块（按这一行是不是局外决策分），经 cand_v29 加到动作嵌入；没打开时为 0。"""
         if not self.cfg.obs_v29 or b["cand_feats"].shape[1] < 14 + V29_CF:
@@ -630,14 +658,14 @@ class PolicyValueNet(nn.Module):
         mac = b["macro"][b["cand_step"]].to(cf29.dtype)[:, None]
         return self.cand_v29(torch.cat([cf29 * (1 - mac), cf29 * mac], -1)).to(act.dtype)
 
-    def _recycle(self, b: dict) -> dict:
+    def _recycle(self, b: dict, token_embeddings: torch.Tensor | None = None) -> dict:
         """回灌（ModelConfig.recycle）的第一遍：不反传梯度跑一遍编码与候选打分，得到回灌特征；返回第二遍要加的量（经清零初始化的 rcy_ 各层，带梯度）
         与第一遍的对数几率。每个候选 6 维：概率、对数概率 / 8、与本步最高分之差 / 8、是不是本步首选、本步的熵、本步最大概率；
         每一步 4 维：熵、最大概率、前两名概率之差、ln(候选数) / 3。全部只来自策略自己的输出（价值不回灌，见 ModelConfig.recycle）。
         不用布尔下标（会让主机等显卡）：没有引用的候选把加量乘 0、加到第 0 条记录上。"""
         with torch.no_grad():
-            e1, ctx1, g1 = self._encode(b)
-            lg1, _ = self._cand_logits(b, e1, ctx1, g1)
+            e1, ctx1, g1 = self._encode(b, token_embeddings=token_embeddings)
+            lg1, _ = self._cand_logits(b, e1, ctx1, g1, final_pass=False)
             lg = lg1.float()
             lp = torch.log_softmax(lg, -1)
             p = lp.exp()
@@ -658,7 +686,7 @@ class PolicyValueNet(nn.Module):
         add = torch.cat([self.rcy_a(fc) * va, self.rcy_b(fc) * vb])
         return {"tok": tok, "tok_add": add, "pool": self.rcy_p(fs), "cand": self.rcy_c(fc), "l1": lg1.detach()}
 
-    def _cand_logits(self, b: dict, e: torch.Tensor, ctx: torch.Tensor, g: torch.Tensor, cand_add: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor | None]:
+    def _cand_logits(self, b: dict, e: torch.Tensor, ctx: torch.Tensor, g: torch.Tensor, cand_add: torch.Tensor | None = None, final_pass: bool = True) -> tuple[torch.Tensor, torch.Tensor | None]:
         """候选打分 → [B, width] 的对数几率（没有的位置为 -inf），以及未来读数头的读数（没打开为 None）。"""
         B, K = b["core_idx"].shape
         vs = self.cfg.vocab_size
@@ -679,12 +707,14 @@ class PolicyValueNet(nn.Module):
         act = act + self._cand_v29(b, act)
         zc = torch.cat([ha, hb, act, self._take(g, b["cand_step"])], -1)
         cmac = b["macro"][b["cand_step"]]
-        score = _split(self.cand_mlp, self.cand_mlp_m, zc, cmac)
+        score = _split(self.cand_mlp, self.cand_mlp_m, zc, cmac, rows=b.get("candidate_rows"))
         fh = None
         if self.cfg.future_head:    # 未来读数头：读数 detach 后经 fh_res 加到战斗候选的打分上（局外候选不加）
             fh = self.fh_pred(zc.detach() if self.cfg.fh_detach else zc)
             res = self.fh_res(fh.detach()).squeeze(-1)
             score = score + torch.where(cmac, torch.zeros_like(res), res).to(score.dtype)
+        if self.cfg.boss_potion_adapter and final_pass:
+            score = score + self._potion_adjustment(b, zc).to(score.dtype)
         logits = score.new_full((B, b["width"]), float("-inf")).index_put((b["cand_step"], b["cand_slot"]), score)
         # 没有候选的行（已结束的对局）保留一个占位，避免整行为 -inf
         logits = torch.where((~b["has_cand"])[:, None] & (torch.arange(logits.shape[1], device=e.device) == 0), 0.0, logits)
@@ -785,9 +815,16 @@ def _split_v13(tf: torch.Tensor, kind: torch.Tensor) -> tuple[torch.Tensor, torc
     return tf.masked_fill(m, 0.0), tf * m
 
 
-def _split(f_combat: nn.Module, f_macro: nn.Module, x: torch.Tensor, macro: torch.Tensor, k: int = 0) -> torch.Tensor:
+def _split(
+    f_combat: nn.Module, f_macro: nn.Module, x: torch.Tensor, macro: torch.Tensor,
+    k: int = 0, *, rows: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> torch.Tensor:
     """按行分给两个头：macro 为真的行用局外决策的头，其余用战斗的头。k 为 0 时头输出一个数（返回 [B]），否则输出 k 个（返回 [B, k]）。"""
-    m = macro.nonzero().squeeze(-1); c = (~macro).nonzero().squeeze(-1)
+    if rows is None:
+        m = macro.nonzero().squeeze(-1)
+        c = (~macro).nonzero().squeeze(-1)
+    else:
+        c, m = rows
     yc, ym = f_combat(x[c]), f_macro(x[m])
     if not k:
         yc, ym = yc.squeeze(-1), ym.squeeze(-1)
@@ -937,6 +974,8 @@ def load_state(net: nn.Module, state: dict, content_names=None) -> None:
     # 分类价值头、战斗辅助头（决策记录 261）：关掉后载入打开时练出的检查点，直接丢掉（hl_beta 已升过时价值会变回数值头的）；
     # 刚打开时旧检查点没有分类头，隐层从数值价值头复制，输出层保持清零
     own = net.state_dict()
+    if not any(k.startswith("boss_potion.") for k in state):
+        state.update({k: v for k, v in own.items() if k.startswith("boss_potion.")})
     for pre in ("value_hl.", "value_hl_m.", "hl_beta", "value_aux.", "kind_x."):
         if not any(k.startswith(pre) for k in own):
             state = {k: v for k, v in state.items() if not k.startswith(pre)}

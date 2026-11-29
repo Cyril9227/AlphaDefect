@@ -6,6 +6,7 @@ import os
 import selectors
 import struct
 import subprocess
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -13,7 +14,11 @@ from .protocol import Obs, parse
 
 REPO = Path(__file__).resolve().parents[2]
 DEFAULT_DLL = REPO / "engine" / "Sts2Headless" / "bin" / "Release" / "net9.0" / "Sts2Headless.dll"
-DOTNET = Path.home() / ".dotnet" / "dotnet"
+_dotnet_name = "dotnet.exe" if os.name == "nt" else "dotnet"
+_local_dotnet = REPO.parent / ".local" / "dotnet" / _dotnet_name
+DOTNET = Path(os.environ.get("STS2_DOTNET") or (
+    _local_dotnet if _local_dotnet.is_file() else Path.home() / ".dotnet" / _dotnet_name
+))
 # Rust 引擎（rust-engine/，`sts2-serve frames` 与 C# 的 serve 同协议）；租用机上放 musl 静态版，用 STS2_RUST_BIN 指定
 RUST_BIN = Path(os.environ.get("STS2_RUST_BIN", REPO / "rust-engine" / "target" / "release" / "sts2-serve"))
 ENGINES = ("csharp", "rust")
@@ -31,7 +36,7 @@ def default_engine() -> str:
 class _Process:
     def __init__(self, dll: Path, log: Any, engine: str = "csharp"):
         if engine not in ENGINES:
-            raise ValueError(f"未知引擎 {engine}（可选 {ENGINES}）")
+            raise ValueError(f"Unknown engine {engine}; available engines: {ENGINES}")
         if engine == "rust":
             # Rust 引擎不支持候选文字（labels）、中途开局（act_start）与路线摘要（route_summary），见 frames.rs
             cmd, env = [str(RUST_BIN), "frames"], None
@@ -39,6 +44,8 @@ class _Process:
             cmd = [str(DOTNET), str(dll), "serve"]
             env = dict(os.environ, DOTNET_ROOT=str(DOTNET.parent), DOTNET_CLI_TELEMETRY_OPTOUT="1",
                        DOTNET_TieredPGO="1")
+            if _local_dotnet.is_file():
+                env.setdefault("STS2_USER_DIR", str(REPO.parent / ".local" / "game-user"))
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, env=env, bufsize=0)
 
     def send(self, req: dict) -> None:
@@ -58,7 +65,7 @@ class _Process:
         while got < n:
             c = self.p.stdout.read(n - got)
             if not c:
-                raise EngineError(f"引擎进程已退出（返回码 {self.p.poll()}）")
+                raise EngineError(f"Engine process exited (return code {self.p.poll()})")
             chunks.append(c)
             got += len(c)
         return b"".join(chunks)
@@ -122,6 +129,9 @@ class VecEnv:
         self.envs = [Sts2Env(*self._args) for _ in range(n)]
         self._pending: set[int] = set()
         self._sel: selectors.BaseSelector | None = None
+        # Windows selectors only support sockets, so read the engine pipes on worker threads.
+        self._executor = ThreadPoolExecutor(max_workers=n) if os.name == "nt" else None
+        self._reads: dict[int, Future[bytes]] = {}
         self._failed: dict[int, EngineError] = {}      # 请求发不出去（进程已退出）的，下一次 recv_ready 当作引擎报错返回
 
     def __len__(self) -> int:
@@ -157,6 +167,8 @@ class VecEnv:
             req = dict(req, labels=self.envs[i].labels)
         try:
             self.envs[i]._proc.send(req)
+            if self._executor is not None:
+                self._reads[i] = self._executor.submit(self.envs[i]._proc.recv)
         except OSError as e:
             # 引擎进程在两次请求之间退出了（被外面结束等）：写管道报 BrokenPipeError。原来异常一路抛出、整轮评测作废；
             # 现在换一个新进程，这一局在下一次 recv_ready 里按引擎报错返回（调用方结束这一局、照常开下一局）
@@ -182,6 +194,21 @@ class VecEnv:
                 self._pending.discard(i)
             if out:
                 return out
+        if self._executor is not None:
+            completed, _ = wait(self._reads.values(), timeout=timeout, return_when=FIRST_COMPLETED)
+            out = []
+            for i, read in list(self._reads.items()):
+                if read not in completed:
+                    continue
+                del self._reads[i]
+                self._pending.discard(i)
+                try:
+                    out.append((i, parse(read.result())))
+                except EngineError as e:
+                    if self.envs[i]._proc.p.poll() is not None:
+                        self._respawn(i)
+                    out.append((i, e))
+            return out
         if self._sel is None:
             self._sel = selectors.DefaultSelector()
             for i, e in enumerate(self.envs):
@@ -200,9 +227,11 @@ class VecEnv:
         return out
 
     def _respawn(self, i: int) -> None:
-        self._sel.unregister(self.envs[i]._proc.p.stdout)
+        if self._sel is not None:
+            self._sel.unregister(self.envs[i]._proc.p.stdout)
         self.envs[i] = Sts2Env(*self._args)
-        self._sel.register(self.envs[i]._proc.p.stdout, selectors.EVENT_READ, i)
+        if self._sel is not None:
+            self._sel.register(self.envs[i]._proc.p.stdout, selectors.EVENT_READ, i)
 
     @property
     def pending(self) -> set[int]:
@@ -213,6 +242,8 @@ class VecEnv:
             self._sel.close()
         for e in self.envs:
             e.close()
+        if self._executor is not None:
+            self._executor.shutdown(wait=True, cancel_futures=True)
 
     def __enter__(self): return self
     def __exit__(self, *exc): self.close()

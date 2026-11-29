@@ -36,13 +36,19 @@ def _gpu():
 
 def start_sampler(run_dir: Path, stop: threading.Event, every: float = 30.0) -> threading.Thread:
     def loop():
-        prev = _cpu_times()
+        try:
+            prev = _cpu_times()
+        except OSError:
+            prev = None
         while not stop.wait(every):
-            cur = _cpu_times()
-            dt, di = cur[0] - prev[0], cur[1] - prev[1]
-            prev = cur
-            used, total = _mem()
-            rec = {"time": time.time(), "cpu_util": round(100 * (1 - di / max(dt, 1)), 1), "mem_gb": round(used, 1), "mem_total_gb": round(total, 1), **_gpu()}
+            rec = {"time": time.time(), **_gpu()}
+            if prev is not None:
+                cur = _cpu_times()
+                dt, di = cur[0] - prev[0], cur[1] - prev[1]
+                prev = cur
+                used, total = _mem()
+                rec.update(cpu_util=round(100 * (1 - di / max(dt, 1)), 1),
+                           mem_gb=round(used, 1), mem_total_gb=round(total, 1))
             with open(run_dir / "resource.jsonl", "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec) + "\n")
     t = threading.Thread(target=loop, daemon=True)

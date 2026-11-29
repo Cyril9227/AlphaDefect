@@ -16,11 +16,16 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 HOME = Path.home()
-LOC = HOME / ".local/share/sls2/game/v0.111.0/res/localization"
+_local_game = REPO.parent / ".local" / "game-v0.111.1"
+_game_dir = Path(os.environ.get("STS2_GAME_DIR") or (
+    _local_game if _local_game.is_dir() else HOME / ".local/share/sls2/game/v0.111.0"
+))
+LOC = _game_dir / "res/localization"
 LOCAL = HOME / ".local/share/sls2/runs/remote/replays"
 OUT = Path("/mnt/c/主存储文件/脚本开发/sls2/回放")
 PUBLIC = HOME / ".local/share/sls2/runs/remote/public/replay"     # 看板公开副本的子页面，由 tools/remote/publish_replay.sh 推到香港服务器
@@ -127,7 +132,7 @@ def main_remote() -> tuple[str, str, str]:
         name = "a"
     h = hosts[name]
     if h.get("pending") or h.get("ssh_host") in (None, "", "待填"):
-        raise RuntimeError(f"主线主机 {name} 还没登记地址")
+        raise RuntimeError(f"No address is registered for the main host {name}")
     key = os.path.expanduser(h.get("key") or "")
     ssh = f"ssh -p {h['port']}" + (f" -i {key} -o IdentitiesOnly=yes" if key else "") + " -o ConnectTimeout=30 -o ServerAliveInterval=30"
     return ssh, f"{h['user']}@{h['ssh_host']}", h["run_dir"]
@@ -152,11 +157,11 @@ def pull() -> None:
     try:
         ssh, addr, run = main_remote()
     except (RuntimeError, OSError, KeyError, ValueError) as e:
-        print("拉取跳过：", e)
+        print("Replay download skipped:", e)
         return
     r = pull_recent(ssh, addr, f"{run}/replays")
     if r.returncode not in (0, 23):
-        print("拉取失败：", r.stderr.strip()[:300])
+        print("Replay download failed:", r.stderr.strip()[:300])
     # 常规评测 2026-10-29 起在协同采集机上跑（tools/remote/remote_eval.py，决策记录 198），通关的回放在那台的 defect-eval/replays/
     hosts = json.loads((REPO / "tools/remote/hosts.json").read_text(encoding="utf-8"))["hosts"]
     for h in hosts.values():
@@ -207,9 +212,9 @@ def build(src: Path, out: Path, home: str, keep: int = KEEP) -> None:
     page = (REPO / "tools/replay_player.html").read_text(encoding="utf-8")
     write_if_changed(out / "index.html", page)
     # 游戏美术（本机资源包里取，已有的跳过；需要虚拟环境里的 Pillow）
-    r = subprocess.run([str(REPO / ".venv/bin/python"), str(REPO / "tools/replay_assets.py"), str(out)], capture_output=True, text=True)
+    r = subprocess.run([sys.executable, "-X", "utf8", str(REPO / "tools/replay_assets.py"), str(out)], capture_output=True, text=True, encoding="utf-8")
     print(r.stdout.strip() or r.stderr.strip()[-300:])
-    print(f"回放 {len(manifest)} 局，输出到 {out}")
+    print(f"Wrote {len(manifest)} replays to {out}")
 
 
 if __name__ == "__main__":

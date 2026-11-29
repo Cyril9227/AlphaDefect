@@ -30,6 +30,9 @@ from .solver_pool import LabelStats
 from .config import TrainConfig
 from .distill import DistillBuffer
 from .features import Ragged, collate_ragged
+from .grpo import policy_advantages, prepare_group
+from .optimization import scheduled_learning_rate
+from .reporting import training_progress
 from .catalog import Catalog
 from .model import CO_POT_SLOTS, CombatOutcomeHeads, PolicyValueNet, load_state, packed_meta, use_tf32, zero_new_vocab
 from .muon import Muon, select as muon_select
@@ -95,6 +98,8 @@ def ppg_aux_phase(net, fwd, opt, buf: list[dict], cfg, device, own_clip, hl_coef
     t0 = time.time()
     data = Ragged.concat([x["data"] for x in buf]); n = len(data)
     per = {"ppo_ret": np.concatenate([x["ret"] for x in buf])}
+    if any("value_mode" in x for x in buf):
+        per["value_mode"] = np.concatenate([x.get("value_mode", x["data"].modes()) for x in buf])
     if cfg.model.combat_aux:
         for k in ("aux_m", "aux_win", "aux_hp"):
             per[k] = np.concatenate([x[k] for x in buf])
@@ -360,7 +365,7 @@ def save_checkpoint(path: Path, net, opt, cfg, version: int, progress: float, to
     """先写临时文件再改名：写到一半被终止也不会留下损坏的检查点。vocab_n 为当时的词表大小，游戏更新后据此找出新增的 ID。
     参数里有 NaN、inf 时不存，留着上一份（2026-10-29 第 68,160 版起全成 NaN，崩溃时又把坏模型存了进去，决策记录 173）。"""
     if not params_finite(net):
-        print(f"第 {version} 版参数里有非有限值，不保存检查点（保留上一份）", flush=True)
+        print(f"Version {version} contains non-finite parameters; keeping the previous checkpoint", flush=True)
         return
     tmp = path.with_suffix(".tmp")
     torch.save({"version": version, "progress": progress, "total_steps": total_steps, "phi_steps": phi_steps, "vocab_n": vocab_n, "obs_format": format_for(cfg.character), "state": net.state_dict(),
@@ -550,13 +555,29 @@ def phi_holdout(net, items: list[dict], device) -> list[list]:
 
 def main(argv=None):
     cfg = TrainConfig.from_args(argv)
+    if cfg.grpo_group_size < 0 or cfg.grpo_group_size == 1:
+        raise SystemExit("grpo_group_size must be 0 or at least 2")
+    if cfg.opt_warmup < 0:
+        raise SystemExit("opt_warmup cannot be negative")
+    if not 0.0 <= cfg.grpo_practice_fraction <= 1.0:
+        raise SystemExit("grpo_practice_fraction must be between 0 and 1")
+    if not np.isfinite(cfg.grpo_return_std_floor) or cfg.grpo_return_std_floor < 0:
+        raise SystemExit("grpo_return_std_floor must be finite and nonnegative")
+    if not np.isfinite(cfg.grpo_gae_mix) or not 0.0 <= cfg.grpo_gae_mix <= 1.0:
+        raise SystemExit("grpo_gae_mix must be between 0 and 1")
+    if cfg.grpo_group_size and cfg.grpo_practice_fraction:
+        run_envs = int(round(cfg.envs_per_actor * cfg.run_fraction))
+        if run_envs >= cfg.envs_per_actor:
+            raise SystemExit("GRPO needs at least one combat-practice engine per actor")
+        if run_envs == 0 and not cfg.chain_problems:
+            raise SystemExit("GRPO needs full runs to collect boss positions or a chain_problems file")
     if cfg.value_probe and (cfg.value_probe_every < 1 or cfg.value_probe_grad_every < 1 or cfg.value_probe_samples < 1
                             or not 0 <= cfg.value_probe_episode_frac <= 1 or cfg.value_probe_max_gb <= 0):
-        raise SystemExit("价值诊断的频率、样本数、空间上限须为正，整局抽样比例须在 [0,1]")
+        raise SystemExit("Value diagnostics require positive frequencies, sample counts and space limits, and a run sampling fraction in [0, 1]")
     if any(any(float(x) > 0 for x in (v or {}).values()) for v in (cfg.combat_explore or {}).values()) and not cfg.explore_offpolicy:
-        raise SystemExit("combat_explore 要求 explore_offpolicy 为开（改选的步要按行为分布 μ 算比率，决策记录 238）")
+        raise SystemExit("combat_explore requires explore_offpolicy to account for the behavior policy")
     if format_for(cfg.character) >= 20 and cfg.model.n_zones < 19:
-        raise SystemExit(f"{cfg.character} 的帧是观测格式 {format_for(cfg.character)}，已知牌堆顶在区域 16–18：model.n_zones 要不小于 19（现在 {cfg.model.n_zones}）")
+        raise SystemExit(f"{cfg.character} uses observation format {format_for(cfg.character)}; model.n_zones must be at least 19 (got {cfg.model.n_zones})")
     # kill（SIGTERM）时走 finally：通知采集进程退出并保存检查点
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     run_dir = Path(cfg.run_dir); run_dir.mkdir(parents=True, exist_ok=True)
@@ -571,19 +592,19 @@ def main(argv=None):
     teacher = None      # 战斗锚定（决策记录 267）：冻结的老师网络，只做前向
     if cfg.combat_anchor_coef > 0:
         if not cfg.combat_anchor_ckpt:
-            raise SystemExit("combat_anchor_coef > 0 要给 combat_anchor_ckpt")
+            raise SystemExit("combat_anchor_coef > 0 requires combat_anchor_ckpt")
         if not Path(cfg.combat_anchor_ckpt).exists() and (run_dir / "latest.pt").exists():
             # 第一次打开时把续训的检查点存成老师（就是上线那一刻的网络）；之后重启沿用这份，不再覆盖
             shutil.copyfile(run_dir / "latest.pt", cfg.combat_anchor_ckpt)
-            print(f"战斗锚定：老师文件不存在，已把 {run_dir / 'latest.pt'} 存成 {cfg.combat_anchor_ckpt}", flush=True)
+            print(f"Combat anchor checkpoint did not exist; copied {run_dir / 'latest.pt'} to {cfg.combat_anchor_ckpt}", flush=True)
         if not Path(cfg.combat_anchor_ckpt).exists():
-            raise SystemExit(f"combat_anchor_ckpt 不存在：{cfg.combat_anchor_ckpt}")
+            raise SystemExit(f"Combat anchor checkpoint not found: {cfg.combat_anchor_ckpt}")
         tb = torch.load(cfg.combat_anchor_ckpt, map_location="cpu", weights_only=False)
         teacher = PolicyValueNet(cfg.model).to(device).eval()
         load_state(teacher, tb["state"]); teacher.fast = net.fast
         for q in teacher.parameters():
             q.requires_grad_(False)
-        print(f"战斗锚定：老师为 {cfg.combat_anchor_ckpt}（第 {tb.get('version')} 版），系数 {cfg.combat_anchor_coef}", flush=True)
+        print(f"Combat anchor: {cfg.combat_anchor_ckpt} (version {tb.get('version')}), coefficient {cfg.combat_anchor_coef}", flush=True)
         del tb
     # 后来新增的头各自一个参数组，按新增顺序排在后面：旧检查点的优化器状态只有前几组，缺的组从零开始
     phi_params = list(net.phi_mlp.parameters())
@@ -652,34 +673,37 @@ def main(argv=None):
         old_n = blob.get("vocab_n") or VOCAB_N_LEGACY
         if old_n < vocab_n:
             zero_new_vocab(net, old_n, vocab_n)
-            print(f"词表 {old_n} → {vocab_n} 项：新增 ID 的嵌入行已清零", flush=True)
+            print(f"Vocabulary expanded from {old_n} to {vocab_n}; initialized new embeddings to zero", flush=True)
         if cfg.route_summary and not (blob.get("config") or {}).get("route_summary"):
             # 刚打开路线摘要：这种记录类型以前没出现过，类型嵌入那一行清零，减小上线时的扰动
             with torch.no_grad():
                 net.kind_emb.weight[int(TokenKind.ROUTE_SUMMARY)].zero_()
-            print("打开路线摘要：记录类型 14 的嵌入行已清零", flush=True)
+            print("Route summaries enabled: initialized record type 14 embeddings to zero", flush=True)
         if blob.get("obs_format", 8) < 9:
             # 观测格式版本 9 新增“升级预览”区域（12），以前没出现过：区域嵌入那一行清零，减小上线时的扰动
             with torch.no_grad():
                 net.zone_emb.weight[int(Zone.UPGRADE_PREVIEW)].zero_()
-            print("观测格式升到版本 9：区域 12 的嵌入行已清零", flush=True)
+            print("Observation format upgraded to version 9: initialized zone 12 embeddings to zero", flush=True)
         if blob.get("obs_format", 8) < 14:
             # 观测格式升到版本 14：打出牌堆（区域 9）里正在结算的牌以前不输出，区域嵌入那一行从没练过，清零减小上线时的扰动
             with torch.no_grad():
                 net.zone_emb.weight[int(Zone.PLAY)].zero_()
-            print("观测格式升到版本 14：区域 9（打出牌堆）的嵌入行已清零", flush=True)
+            print("Observation format upgraded to version 14: initialized zone 9 embeddings to zero", flush=True)
         if blob.get("obs_format", 8) < 18:
             # 观测格式升到版本 18（决策记录 210）：奖励分组的区域 13–15 以前没出现过，区域嵌入那几行清零，减小上线时的扰动
             with torch.no_grad():
                 for z in (Zone.REWARD_GROUP1, Zone.REWARD_GROUP2, Zone.REWARD_GROUP3):
                     net.zone_emb.weight[int(z)].zero_()
-            print("观测格式升到版本 18：区域 13–15（奖励分组）的嵌入行已清零", flush=True)
+            print("Observation format upgraded to version 18: initialized zones 13-15 embeddings to zero", flush=True)
         if blob.get("obs_format", 8) < 11:
             # 观测格式升到版本 11：新记录类型 15（战斗计数）以前没出现过，类型嵌入那一行清零，上线时输出与版本 10 相同
             with torch.no_grad():
                 net.kind_emb.weight[int(TokenKind.COMBAT_STAT)].zero_()
-            print("观测格式升到版本 11：记录类型 15 的嵌入行已清零", flush=True)
+            print("Observation format upgraded to version 11: initialized record type 15 embeddings to zero", flush=True)
         if "opt" in blob:
+            warmup_left = int(blob.get("optimizer_warmup_left", 0))
+            if not 0 <= warmup_left <= cfg.opt_warmup:
+                raise SystemExit("Checkpoint warmup progress does not match opt_warmup; keep the original warmup duration when resuming")
             sd = blob["opt"]
             # 排在最后的几组可开关的参数（整局预生成内容 fut、分类价值头 hl、战斗辅助头 aux；决策记录 259、261）：检查点与现在开关不同时，
             # 按名字把检查点的组对到现在的组上，关掉的组连同状态去掉，新开的组从零开始（下面补组），参数编号按新顺序重排
@@ -699,11 +723,11 @@ def main(argv=None):
                         ids.append(nid); nid += 1
                     g["params"] = ids; pgs.append(g)
                 sd = {"state": state, "param_groups": pgs}
-                print(f"可开关参数组 {old_x} → {new_x}：优化器状态按名字对齐（去掉 {[x for x in old_x if x not in new_x]}）", flush=True)
+                print(f"Optional parameter groups changed from {old_x} to {new_x}; matched optimizer state by name (removed {[x for x in old_x if x not in new_x]})", flush=True)
                 # 新开的组若排在保留的组之前，要等补组后按新顺序排：只有 new_x 里新开的都排在保留的之后时才能直接补在末尾
                 kept = [x for x in new_x if x in byname]
                 if new_x[:len(kept)] != kept:
-                    raise SystemExit(f"可开关参数组的新顺序 {new_x} 不能在保留的 {kept} 之后直接补齐，需要手工迁移优化器状态")
+                    raise SystemExit(f"New parameter group order {new_x} cannot be appended after {kept}; optimizer state requires manual migration")
             while len(sd["param_groups"]) < len(groups):
                 g = dict(sd["param_groups"][0]); n0 = sum(len(x["params"]) for x in sd["param_groups"])
                 g["params"] = list(range(n0, n0 + len(groups[len(sd["param_groups"])])))
@@ -716,22 +740,26 @@ def main(argv=None):
                     if st and k in st and st[k].shape != p.shape and st[k].dim() == p.dim() and st[k].shape[0] == p.shape[0]:
                         if st[k].shape[1] < p.shape[1]:
                             st[k] = torch.cat([st[k], st[k].new_zeros(p.shape[0], p.shape[1] - st[k].shape[1])], 1)
-                            print(f"优化器状态 {tuple(st[k].shape)}：{k} 按新形状补 0", flush=True)
+                            print(f"Optimizer state {k}: padded shape {tuple(st[k].shape)} with zeros", flush=True)
                         else:       # 关掉后来追加的内容先验列（决策记录 264）：截掉最后几列
                             st[k] = st[k][:, :p.shape[1]].contiguous()
-                            print(f"优化器状态 {tuple(st[k].shape)}：{k} 截掉多出的列", flush=True)
+                            print(f"Optimizer state {k}: removed extra columns from shape {tuple(st[k].shape)}", flush=True)
         else:
             # 模型扩容后的检查点（tools/grow_model.py）不带优化器状态：全新的 Adam 头几步步子偏大，先从一成学习率逐步升上去
             warmup_left = cfg.opt_warmup
-            print(f"检查点不带优化器状态（模型扩容）：重新建立优化器，前 {warmup_left} 次更新学习率从一成逐步升到 {cfg.lr}", flush=True)
+            print(f"Checkpoint has no optimizer state; initialized a new optimizer with a {warmup_left}-update warmup to learning rate {cfg.lr}", flush=True)
         # 优化器状态里带着上次的学习率，载入后会盖掉配置：按配置重设，改 lr 的分叉才真正生效（2026-10-26 降学习率前发现）
+        old_rates = [g["lr"] for g in opt.param_groups if g["lr"] != cfg.lr]
+        if warmup_left and "opt" in blob:
+            print(f"Optimizer warmup resumes with {warmup_left} updates remaining (target learning rate {cfg.lr})", flush=True)
+        elif old_rates and not warmup_left:
+            print(f"Reset learning rate to {cfg.lr} for {len(old_rates)} optimizer groups "
+                  f"(previous rates: {', '.join(str(rate) for rate in sorted(set(old_rates)))})", flush=True)
         for g in opt.param_groups:
-            if g["lr"] != cfg.lr:
-                print(f"学习率 {g['lr']} → {cfg.lr}（按配置）", flush=True)
             g["lr"] = cfg.lr
         version, progress, total_steps = blob["version"], blob["progress"], blob["total_steps"]
         phi_steps = blob.get("phi_steps", 0)
-        print(f"从检查点继续：版本 {version}，进度 {progress:.2f}，已用 {total_steps} 步，打分头已训练 {phi_steps} 步", flush=True)
+        print(f"Resuming checkpoint: version {version}, curriculum progress {progress:.2f}, {total_steps:,} total decisions, scoring head {phi_steps:,} updates", flush=True)
     # Muon（储君决策记录第 25 条）：隐藏层的二维权重改由 Muon 更新，挂在 opt.muon 上（guarded_step 先走它）；
     # 检查点里有 muon 就接着它的动量，否则（刚从 Adam 切过来）接着 Adam 的一阶矩
     muon = None
@@ -741,11 +769,11 @@ def main(argv=None):
         n_ok = muon.load_state_dict(msd) if msd else muon.init_from_adam(opt)
         opt.muon = muon
         n_el = sum(p.numel() for p in muon.params)
-        print(f"Muon：{len(muon.params)} 个二维权重、{n_el} 个参数（共 {sum(p.numel() for p in net.parameters())}），学习率 {muon.lr}，"
-              f"动量 {muon.momentum}{'（Nesterov）' if muon.nesterov else ''}，迭代 {muon.ns_steps} 次；"
-              f"动量{'接着检查点里的' if msd else '接着 Adam 的一阶矩'} {n_ok} 个", flush=True)
+        print(f"Muon: {len(muon.params)} matrices, {n_el} parameters (of {sum(p.numel() for p in net.parameters())}), learning rate {muon.lr}, "
+              f"momentum {muon.momentum}{' (Nesterov)' if muon.nesterov else ''}, {muon.ns_steps} iterations; "
+              f"restored momentum for {n_ok} tensors from {'checkpoint' if msd else 'Adam first moments'}", flush=True)
     elif ckpt.exists() and blob.get("muon"):
-        print("检查点里有 Muon 的动量，但这次用 Adam：Muon 管过的参数接着 Adam 里切换前留下的状态", flush=True)
+        print("Checkpoint contains Muon momentum; using the previous Adam state for parameters managed by Muon", flush=True)
     shaping = lambda: cfg.deck_shaping if phi_steps >= cfg.phi_warmup else 0.0
     # 胜率势能（决策记录 189）：胜率小模型在学习进程里与主模型一起在线训练（只训通关头，标签为训练整局最后是否通关），
     # 随权重发给采集进程；采集进程按 Φ = wp_coef × 预测通关概率 给整局做势能塑形。检查点里有就接着练，否则从离线模型（wp_init）开始
@@ -760,7 +788,7 @@ def main(argv=None):
         wp_steps = (wb or {}).get("steps", 0)
         wp_rounds = (wb or {}).get("rounds", wp_steps)      # 训练过的更新次数（升系数按它算）；旧检查点每次更新只训一步，同步数
         wp_opt = torch.optim.AdamW(wp_net.parameters(), lr=cfg.wp_lr, weight_decay=0.01)
-        print(f"胜率势能：模型{'接着检查点' if wb else ('从离线模型 ' + cfg.wp_init) if init else '从头'}，已在线训练 {wp_steps} 步", flush=True)
+        print(f"Win-probability model: {'resumed from checkpoint' if wb else ('initialized from ' + cfg.wp_init) if init else 'initialized from scratch'}, {wp_steps} online updates", flush=True)
     wp_coef = lambda: cfg.wp_shaping * float(np.clip((wp_rounds - cfg.wp_warmup) / max(1, cfg.wp_ramp), 0, 1)) if wp_net is not None else 0.0
     wp_state = lambda: {"model": {k: v.detach().cpu() for k, v in wp_net.state_dict().items()}, "args": dict(wp_net_args), "steps": wp_steps,
                         "rounds": wp_rounds}
@@ -772,7 +800,7 @@ def main(argv=None):
     if cfg.ema_decay > 0:
         ema = {k: (ema_loaded[k].to(device=v.device, dtype=torch.float32) if ema_loaded is not None and k in ema_loaded and ema_loaded[k].shape == v.shape
                    else v.detach().float().clone()) for k, v in net.state_dict().items() if torch.is_floating_point(v) and k != "hl_beta"}
-        print(f"滑动平均权重：衰减 {cfg.ema_decay}，{'接着检查点里的' if ema_loaded is not None else '从当前参数起'}", flush=True)
+        print(f"Moving-average weights: decay {cfg.ema_decay}, {'restored from checkpoint' if ema_loaded is not None else 'initialized from current weights'}", flush=True)
     ema_state = lambda: {k: (ema[k].to(v.dtype) if k in ema else v).detach().cpu() for k, v in net.state_dict().items()}
     # 跳过稳赢战斗的结果头（config.co_heads，model.CombatOutcomeHeads）：单独的模块与 Adam，读主干的 detach 副本，不影响策略与价值的学习；
     # 随检查点保存（co、co_opt）、随权重文件发给采集进程（co_state）。检查点里没有时用 co_init 的头作初值（tools/combat_model.py 训好的冻结主干模型）
@@ -785,16 +813,16 @@ def main(argv=None):
             co.load_state_dict(cblob["co"])
             if cblob.get("co_opt"):
                 co_opt.load_state_dict(cblob["co_opt"])
-            print("结果头：接着检查点里的", flush=True)
+            print("Outcome head restored from checkpoint", flush=True)
         elif cfg.co_init:
             init = torch.load(cfg.co_init, map_location="cpu", weights_only=False)["state"]
             co.load_state_dict({k: v for k, v in init.items() if k.startswith(("hp.", "pot."))})
-            print(f"结果头：初值取自 {cfg.co_init}", flush=True)
+            print(f"Outcome head initialized from {cfg.co_init}", flush=True)
         else:
-            print("结果头：从随机初值起", flush=True)
+            print("Outcome head initialized with random weights", flush=True)
     co_extra = lambda: {"co_state": {k: v.detach().cpu() for k, v in co.state_dict().items()}} if co is not None else {}
     pub_extra = lambda: {**wp_extra(), **({"ema_state": ema_state()} if ema is not None else {}), **co_extra()}
-    ck_extra = lambda: {**({"winprob": wp_state()} if wp_net is not None else {}), **({"ema": {k: v.detach().cpu() for k, v in ema.items()}} if ema is not None else {}),
+    ck_extra = lambda: {"optimizer_warmup_left": warmup_left, **({"winprob": wp_state()} if wp_net is not None else {}), **({"ema": {k: v.detach().cpu() for k, v in ema.items()}} if ema is not None else {}),
                         **({"muon": muon.state_dict()} if muon is not None else {}),
                         **({"co": {k: v.detach().cpu() for k, v in co.state_dict().items()}, "co_opt": co_opt.state_dict()} if co is not None else {})} or None
     shm = Path("/dev/shm") if Path("/dev/shm").exists() else run_dir
@@ -802,7 +830,7 @@ def main(argv=None):
     # 分类价值头的换用比例（决策记录 261）：写在网络的缓冲里（随权重发给采集进程、存进检查点），每版按门槛决定升不升，见 config.hl_gate
     hl_ratio = None
     if cfg.model.value_hl:
-        print(f"分类价值头：第 {version} 版换用比例 {float(net.hl_beta):.3f}（第 {cfg.hl_start} 版起，均方误差之比不超过 {cfg.hl_gate} 时每版加 1/{cfg.hl_ramp}）", flush=True)
+        print(f"Categorical value head: version {version}, blend {float(net.hl_beta):.3f} (starts at {cfg.hl_start}, MSE ratio limit {cfg.hl_gate}, ramp {cfg.hl_ramp} updates)", flush=True)
     publish(net, weights_path, version, progress, shaping(), pub_extra())
 
     ctx = mp.get_context("spawn")
@@ -811,7 +839,8 @@ def main(argv=None):
     # local_queue_items 给出时这一级只留这么多条，本机轨迹基本只在缓冲里排队
     q_items = max(64, int(cfg.queue_steps * cfg.batch_steps / cfg.queue_item_steps))
     out_q = ctx.Queue(maxsize=cfg.local_queue_items if cfg.bridge_port and cfg.local_queue_items else q_items); stop = ctx.Event()
-    actors = [ctx.Process(target=run_actor, args=(r, cfg, str(weights_path), out_q, stop), daemon=True) for r in range(cfg.actors)]
+    resumed_version = version if ckpt.exists() and "opt" in blob else None
+    actors = [ctx.Process(target=run_actor, args=(r, cfg, str(weights_path), out_q, stop, resumed_version), daemon=True) for r in range(cfg.actors)]
     if cfg.eval_runs > 0 and cfg.eval_envs > 0:
         # 评测进程要开自己的工作进程，所以不能是守护进程；它在本进程退出后自行退出（退出时也会被强制结束）
         actors.append(ctx.Process(target=run_evaluator, args=(cfg, str(weights_path), str(run_dir), stop), daemon=False))
@@ -826,7 +855,7 @@ def main(argv=None):
             feeder = Feeder(out_q, q_items)
         bridge = BridgeServer(cfg.bridge_bind, cfg.bridge_port, load_token(cfg.bridge_token_file), feeder.buf.put, weights_path)
         bridge.set_version(version)
-        print(f"双机协同：在 {cfg.bridge_bind}:{cfg.bridge_port} 等远程采集机", flush=True)
+        print(f"Waiting for remote actors at {cfg.bridge_bind}:{cfg.bridge_port}", flush=True)
     sampler_stop = threading.Event(); start_sampler(run_dir, sampler_stop)
     from .value_probe import LearnerProbe
     value_probe = LearnerProbe(cfg) if cfg.value_probe else None
@@ -845,11 +874,14 @@ def main(argv=None):
     group_pending: dict = {}        # 同种子成组采集（决策记录 267）：种子 → [第一局到的时刻, 组大小, 各局的延后局外轨迹（没有局外步为 None）]
     group_c = 0.0                   # 同组基线的控制变量系数（逐版滑动平均，从 0 起：先不加噪声，等估出来再用）
     if cfg.combat_anchor_rows not in ("combat", "macro", "all"):
-        raise SystemExit(f"combat_anchor_rows 只能是 combat / macro / all（现在是 {cfg.combat_anchor_rows!r}）")
+        raise SystemExit(f"combat_anchor_rows must be combat, macro or all (got {cfg.combat_anchor_rows!r})")
     if cfg.macro_seg_adv and not cfg.macro_cross_segment:
-        raise SystemExit("macro_seg_adv 要求 macro_cross_segment（局外步仍要等整局、按组放行，决策记录 269）")
+        raise SystemExit("macro_seg_adv requires macro_cross_segment")
     if cfg.run_group > 1 and not cfg.macro_cross_segment:
-        raise SystemExit("run_group > 1 要求 macro_cross_segment（同组的局要按整局算局外优势，决策记录 267）")
+        raise SystemExit("run_group > 1 requires macro_cross_segment")
+    session_start_steps = total_steps
+    print(f"Session target: {max(0, cfg.total_steps - session_start_steps):,} decisions. "
+          f"Detailed metrics: {run_dir / 'log.jsonl'}", flush=True)
     t_last = time.time(); steps_since = 0
     got_any = False
     card_acc = {"cards": [], "ancient": []}
@@ -860,6 +892,10 @@ def main(argv=None):
             # 以前按开局版本整局丢弃，打得越深的局越容易被丢，学不到 Boss 和后几幕。
             # 全部过旧的局不参与学习，但结局照样计入统计（ended），统计才不偏向短局。
             trajs, ended, run_items, n_steps, dropped, stale, n_deferred = [], [], [], 0, 0, 0, 0
+            grpo_stats = {"groups": 0, "rollouts": 0, "steps": 0, "chain_groups": 0,
+                          "stale_groups": 0, "zero_variance_groups": 0,
+                          "low_variance_groups": 0, "return_std_sum": 0.0}
+            group_items = deque()
             long_kept = 0       # 超长局里本该判过旧、照样入训的步数（long_keep_steps）
             grp_acc: dict = {}
             if cfg.macro_cross_segment:      # 太久等不到最后一段的整局（采集端重启、连接断开）丢掉
@@ -877,19 +913,42 @@ def main(argv=None):
             phi_fresh = []      # 这一批新到的打分标签：训练打分头之前先打一次分，看它在没见过的局面上的区分能力
             engine_err_n = 0    # 这一批里采集端报来的引擎报错局数（这些局已作废，不在 ended 里）
             t_collect = time.time()
-            while n_steps < cfg.batch_steps:
+            while n_steps < cfg.batch_steps or group_items:
                 # 刚启动时引擎要一起初始化（v0.111.0 起 192 个引擎同时启动要 60 多秒），收到第一条轨迹之前多等一会
-                wait = 60 if got_any else 600
-                try:
-                    kind, rank, item = (feeder or out_q).get(timeout=wait)
-                except queue.Empty:
-                    raise RuntimeError(f"{wait} 秒没有收到轨迹，采集进程可能已退出")
-                got_any = True
-                if kind == "error":
-                    raise RuntimeError(f"采集进程 {rank} 出错：\n{item}")
-                if kind == "engine_error":      # 引擎报错的局已在采集端作废、没有轨迹；只计数，并入这一版的 stuck（监督脚本的 0.1% 报警线按它算）
-                    engine_err_n += 1
-                    continue
+                if group_items:
+                    rank, item = group_items.popleft()
+                else:
+                    wait = 60 if got_any else 600
+                    try:
+                        kind, rank, item = (feeder or out_q).get(timeout=wait)
+                    except queue.Empty:
+                        raise RuntimeError(f"No trajectories received for {wait} seconds; an actor may have exited")
+                    got_any = True
+                    if kind == "error":
+                        raise RuntimeError(f"Actor {rank} failed:\n{item}")
+                    if kind == "engine_error":      # the actor discarded this episode; count it as stuck
+                        engine_err_n += 1
+                        continue
+                    if "grpo_episodes" in item:
+                        try:
+                            group = prepare_group(item["grpo_episodes"], cfg.grpo_group_size, version, cfg.max_policy_lag,
+                                                  cfg.grpo_return_std_floor, cfg.grpo_length_normalize)
+                        except (KeyError, TypeError, ValueError) as e:
+                            raise RuntimeError(f"Invalid GRPO group from actor {rank}: {e}") from e
+                        if group is None:
+                            grpo_stats["stale_groups"] += 1
+                            continue
+                        grpo_stats["groups"] += 1
+                        grpo_stats["rollouts"] += len(group)
+                        grpo_stats["steps"] += sum(episode["len"] for episode in group)
+                        grpo_stats["chain_groups"] += int(all(episode.get("chain") for episode in group))
+                        return_std = float(np.std([episode["reward"] for episode in group]))
+                        grpo_stats["return_std_sum"] += return_std
+                        grpo_stats["low_variance_groups"] += int(0.0 < return_std < cfg.grpo_return_std_floor)
+                        if all(episode["grpo_advantage"] == 0.0 for episode in group):
+                            grpo_stats["zero_variance_groups"] += 1
+                        group_items.extend((rank, episode) for episode in group)
+                        continue
                 item["remote"] = rank >= REMOTE_RANK0       # 远程采集机（bridge.py）的采集进程编号从 REMOTE_RANK0 起
                 if item["mode"] == MODE_RUN:
                     run_items.append(item)
@@ -973,11 +1032,9 @@ def main(argv=None):
             if cfg.combat_value_frac < 1:       # 只训局外（决策记录 267）：战斗步只抽一部分训价值头与辅助头
                 use = use[macro[use] | (np.random.random(len(use)) < cfg.combat_value_frac)]
             # 非战斗决策与战斗步的优势尺度不同，分开标准化；策略损失里非战斗决策加权
-            adv_n = np.zeros_like(adv)
-            for grp in (fresh & macro & ~legacy, fresh & ~macro):
-                if grp.any():
-                    adv_n[grp] = (adv[grp] - adv[grp].mean()) / (adv[grp].std() + 1e-8)
+            adv_n, policy_weight = policy_advantages(adv, trajs, fresh, macro, legacy, cfg.grpo_gae_mix)
             w_pi = np.where(legacy, 0.0, np.where(macro, 0.0 if cfg.combat_only_pi else cfg.macro_pi_coef, 0.0 if cfg.macro_only_pi else 1.0)).astype(np.float32)   # 旧办法：强制探索的步不进策略梯度
+            w_pi *= policy_weight
             N = len(use)
             # 局外有效样本（决策记录 197，只统计）：按决策类型 [入训步数, 其中多选, 其中改选, 多选步 |标准化优势| 合计, 多选步 策略权重 × |优势| 合计]
             dec = data.header[:, 1].astype(np.int64); multi = np.diff(data.cand_off) > 1
@@ -994,14 +1051,12 @@ def main(argv=None):
 
             # ---- PPO 更新
             # 专项日程（决策记录 287）：学习率线性衰减、锚定系数线性降到 0、开头只训价值一侧
-            lr_now = cfg.lr * (1.0 - (1.0 - cfg.lr_final_frac) * min(1.0, version / cfg.lr_decay_until)) if cfg.lr_decay_until else cfg.lr
+            lr_now, warmup_left, warming_up = scheduled_learning_rate(
+                cfg.lr, version, cfg.lr_decay_until, cfg.lr_final_frac, warmup_left, cfg.opt_warmup)
             anc_coef = cfg.combat_anchor_coef * (max(0.0, 1.0 - version / cfg.combat_anchor_until) if cfg.combat_anchor_until else 1.0)
             teacher_on = teacher is not None and anc_coef > 0
             value_only = version < cfg.value_warmup_until
-            if warmup_left > 0:
-                lr_now = lr_now * (0.1 + 0.9 * (cfg.opt_warmup - warmup_left + 1) / cfg.opt_warmup)
-                warmup_left -= 1
-            if warmup_left > 0 or cfg.lr_decay_until or lr_now != cfg.lr:
+            if warming_up or cfg.lr_decay_until or lr_now != cfg.lr:
                 for g in opt.param_groups:
                     g["lr"] = lr_now
                 if muon is not None:
@@ -1020,6 +1075,8 @@ def main(argv=None):
                               np.where(macro, DIAG_SINGLE, np.where(forced, DIAG_COMBAT_F, DIAG_COMBAT))).astype(np.int64)
             per_step = {"ppo_a": actions, "ppo_olp": beh_logp, "ppo_adv": adv_n, "ppo_ret": ret, "ppo_w": w_pi,
                         "ppo_klp": old_logp, "ppo_klw": (~forced).astype(np.float32), "ppo_g": diag_g}
+            if cfg.grpo_policy_as_run:
+                per_step["value_mode"] = np.concatenate([np.full(t["len"], t["mode"], np.int64) for t in trajs])
             if cfg.model.combat_aux:     # 战斗辅助头的标签（决策记录 261）：旧采集端、跨段的局外轨迹没有，按没有标签算
                 aux_get = lambda t, k, dt: t[k] if t.get(k) is not None and len(t[k]) == t["len"] else np.zeros(t["len"], dt)
                 per_step["aux_m"] = np.concatenate([aux_get(t, "aux_m", bool) for t in trajs]).astype(np.float32) * (~macro)
@@ -1050,7 +1107,8 @@ def main(argv=None):
                              "macro": explained_variance(vals_all[fresh & macro & ~legacy], ret[fresh & macro & ~legacy].astype(np.float64))}}
             if value_probe:
                 health["value_probe"] = value_probe.observe(net, data, trajs, ret, fresh & ~legacy, macro, version,
-                    actions=actions, behavior_logp=beh_logp, advantages=adv_n, policy_weights=w_pi)
+                    actions=actions, behavior_logp=beh_logp, advantages=adv_n, policy_weights=w_pi,
+                    value_modes=per_step.get("value_mode"))
             hgroups = _health_groups(net)
             with torch.no_grad():
                 h_before = {k: [p.detach().clone() for p in ps] for k, ps in hgroups.items()}
@@ -1126,7 +1184,7 @@ def main(argv=None):
                         if gd_acc["n"] >= cfg.grad_decomp_mb:
                             out = grad_decomp_report(gd_acc, version)
                             (run_dir / "grad_decomp.json").write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
-                            print("梯度分解：" + json.dumps(out, ensure_ascii=False), flush=True)
+                            print("Gradient breakdown: " + json.dumps(out, ensure_ascii=False), flush=True)
                             raise SystemExit(0)
                         k_mb += 1; nb += 1
                         continue
@@ -1197,7 +1255,7 @@ def main(argv=None):
                     with open(nan_dir / f"v{version + 1}.pkl", "wb") as f:
                         pickle.dump({"version": version + 1, "skipped": n_skip, "data": data.select(use),
                                      **{k: v[use] for k, v in per_step.items()}, "adv_raw": adv[use], "forced": forced[use], "macro": macro[use]}, f)
-                print(f"第 {version + 1} 版：{n_skip} 个小批梯度不是有限值，已跳过", flush=True)
+                print(f"Version {version + 1}: skipped {n_skip} batches with non-finite gradients", flush=True)
             for i, k in enumerate(("loss_pi", "loss_v", "entropy", "approx_kl", "clip_frac")):
                 stats[k] = acc[i]
             stats["entropy_macro"], stats["loss_v_macro"], stats["entropy_map"] = acc[5], acc[6], acc[8]
@@ -1238,6 +1296,8 @@ def main(argv=None):
             if cfg.ppg_every > 0:
                 keep = use if cfg.ppg_keep >= 1 else np.sort(np.random.choice(use, max(1, int(len(use) * cfg.ppg_keep)), replace=False))
                 item = {"data": data.select(keep), "ret": ret[keep].astype(np.float32)}
+                if "value_mode" in per_step:
+                    item["value_mode"] = per_step["value_mode"][keep]
                 if cfg.model.combat_aux:
                     item.update({k: per_step[k][keep] for k in ("aux_m", "aux_win", "aux_hp")})
                 ppg_buf.append(item); ppg_buf = ppg_buf[-cfg.ppg_every:]
@@ -1279,8 +1339,8 @@ def main(argv=None):
             t_learn = time.time() - t_learn
             if not params_finite(net):
                 # 跳过非有限梯度之后仍出现：不发布、不保存，放 STOP 让看门狗不再拉起，等人决定（不自动回退）
-                (run_dir / "STOP").write_text(f"第 {version + 1} 版参数出现非有限值，训练自行停下（决策记录 173）\n", encoding="utf-8")
-                raise RuntimeError(f"第 {version + 1} 版参数出现非有限值，已停下")
+                (run_dir / "STOP").write_text(f"Training stopped: version {version + 1} contains non-finite parameters\n", encoding="utf-8")
+                raise RuntimeError(f"Training stopped: version {version + 1} contains non-finite parameters")
 
             # ---- 课程进度（只看战斗课程）
             # 固定的 Boss 名额、第二幕真实快照练习不随进度变，不参与进度调节，单独统计
@@ -1342,6 +1402,7 @@ def main(argv=None):
                 for k, w in t["bosses"]:
                     b = run_bosses.setdefault(k, [0, 0]); b[0] += int(w); b[1] += 1
             rec = {"time": round(now, 1), "version": version, "total_steps": total_steps, "sps": round(sps), "episodes": len(ended), "dropped": dropped, "stale_steps": stale, "long_kept": long_kept,
+                   **({"grpo": grpo_stats} if cfg.grpo_group_size else {}),
                    **({"macro_deferred": n_deferred, "macro_pending": len(macro_pending)} if cfg.macro_cross_segment else {}),
                    # 同种子成组采集（决策记录 267）：放行的组数与到齐的组数、局外步数、有同伴的步数与平均同伴数、有同伴的步上调整前后优势的均方根、
                    # 各局第一次没有同伴的局外步序号与层数（中位）、还在等的组数
@@ -1354,7 +1415,7 @@ def main(argv=None):
                                  "pending": len(group_pending), "c": round(group_c, 4),
                                  "c_hat": round(grp_acc["am"] / grp_acc["mm"], 4) if grp_acc.get("mm", 0.0) > 0 else None}} if cfg.run_group > 1 else {}),
                    "combat_episodes": len(combat), "win_rate": round(win_rate, 4) if combat else None, "return": mean(combat, "reward"),
-                   "hp_delta": mean(combat, "hp_delta"), "ep_len": round(float(np.mean([t.get("run_len", t["len"]) for t in ended])), 1),
+                   "hp_delta": mean(combat, "hp_delta"), "ep_len": round(float(np.mean([t.get("run_len", t["len"]) for t in ended])), 1) if ended else None,
                    "boss_episodes": len(boss),
                    # 各幕 Boss 的胜场与场数（一批里样本不多，看板上累计多批再算胜率）
                    "boss_wins": [int(sum(t["win"] for t in boss if t["act"] == a)) for a in range(3)],
@@ -1413,8 +1474,9 @@ def main(argv=None):
                    "cur": {k: [int(a), int(b), int(c), int(d), round(e, 2)] for k, (a, b, c, d, e) in sorted(cur.items())}, "macro_eff": macro_eff, "macro_diag": mdiag, "health": health,
                    "remote_used": int(sum(int(t["fresh"].sum()) for t in trajs if t.get("remote"))), **(bridge.stats() if bridge is not None else {}),
                    "stuck": int(sum(t["stuck"] for t in ended)) + engine_err_n, "engine_errors": engine_err_n, "progress": round(progress, 3),
-                   "lag": round(float(np.mean([version - 1 - t["vers"][-1] for t in ended])), 2),
-                   "t_collect": round(t_collect, 2), "t_learn": round(t_learn, 2), "t_prep": round(t_prep, 2), "t_ppo": round(t_ppo, 2), "t_mb_wait": round(timing.get("wait", 0.0), 2), "epochs": epochs_done, **{k: round(v, 4) for k, v in stats.items()}}
+                   "lag": round(float(np.mean([version - 1 - t["vers"][-1] for t in ended])), 2) if ended else None,
+                   "t_collect": round(t_collect, 2), "t_learn": round(t_learn, 2), "t_prep": round(t_prep, 2), "t_ppo": round(t_ppo, 2), "t_mb_wait": round(timing.get("wait", 0.0), 2), "epochs": epochs_done,
+                   **{k: v if k in ("lr_now", "muon_lr") else round(v, 4) for k, v in stats.items()}}
             if flush_cards:
                 card_acc = {"cards": [], "ancient": []}
             log.write(json.dumps(rec, ensure_ascii=False) + "\n"); log.flush()
@@ -1423,8 +1485,7 @@ def main(argv=None):
                 "progress": progress, "pid": os.getpid(), "actors": cfg.actors, "envs_per_actor": cfg.envs_per_actor,
                 "learner_device": cfg.learner_device, "actor_device": cfg.actor_device, "model": cfg.to_dict()["model"]}, ensure_ascii=False), encoding="utf-8")
             if version % cfg.log_every == 0:
-                print(" ".join(f"{k}={v}" for k, v in rec.items() if k not in ("run_floors", "run_choices", "run_deaths", "run_bosses", "phi_fresh", "run_ancient", "run_cards", "run_fresh_kind",
-                                                                            "explore_td", "explore_runs", "lag_split", "rank_lag", "cur", "macro_eff", "macro_diag", "boss_deck", "health")), flush=True)
+                print(training_progress(rec, session_start_steps, cfg.total_steps), flush=True)
             if version % cfg.save_every == 0:
                 save_checkpoint(ckpt, net, opt, cfg, version, progress, total_steps, phi_steps, vocab_n, ck_extra())
     finally:

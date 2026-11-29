@@ -8,6 +8,7 @@ Godot 的纹理（.ctex，非显存压缩）里直接嵌着一张 WebP 或 PNG�
 from __future__ import annotations
 
 import io
+import os
 import re
 import struct
 import sys
@@ -15,7 +16,12 @@ from pathlib import Path
 
 from PIL import Image
 
-PCK = Path("/mnt/c/Program Files (x86)/Steam/steamapps/common/Slay the Spire 2/SlayTheSpire2.pck")
+if os.name == "nt":
+    _default_pck = (Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
+                    / "Steam/steamapps/common/Slay the Spire 2/SlayTheSpire2.pck")
+else:
+    _default_pck = Path("/mnt/c/Program Files (x86)/Steam/steamapps/common/Slay the Spire 2/SlayTheSpire2.pck")
+PCK = Path(os.environ.get("STS2_PCK") or _default_pck)
 
 
 class Pck:
@@ -23,7 +29,7 @@ class Pck:
         self.f = open(path, "rb")
         magic, fmt, *_ , flags = struct.unpack("<4s5I", self.f.read(24))
         if magic != b"GDPC":
-            raise ValueError("不是 pck 文件")
+            raise ValueError("Not a PCK file")
         base = struct.unpack("<Q", self.f.read(8))[0]
         if fmt >= 3:
             d = struct.unpack("<Q", self.f.read(8))[0]
@@ -107,6 +113,11 @@ def build(out: Path, vocab: list[str]) -> int:
             tres = f"images/atlases/{cat.lower()}_atlas.sprites/{low}.tres"
             if tres in files:
                 put(out / cat.lower() / f"{entry}.webp", lambda: pck.sprite(tres), 96)
+            else:
+                # Some newer game assets are standalone textures, not atlas sprites.
+                png = f"images/{cat.lower()}s/{low}.png"
+                if png + ".import" in files:
+                    put(out / cat.lower() / f"{entry}.webp", lambda: pck.image(png), 96)
     for p in files:   # 意图（每类第一帧与总图标）、地图节点、Boss 图标、顶栏、能量
         m = re.match(r"images/packed/intents/(intent_[a-z_]+|attack/intent_attack_\d)\.png\.import$", p)
         if m:
@@ -141,4 +152,4 @@ def build(out: Path, vocab: list[str]) -> int:
 if __name__ == "__main__":
     repo = Path(__file__).resolve().parents[1]
     vocab = (repo / "engine/catalog/vocab.txt").read_text(encoding="utf-8").split("\n")
-    print(f"新增 {build(Path(sys.argv[1]) / 'assets', vocab)} 张图")
+    print(f"Added {build(Path(sys.argv[1]) / 'assets', vocab)} images")

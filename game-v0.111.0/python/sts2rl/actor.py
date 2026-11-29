@@ -36,13 +36,15 @@ from .config import deck_size_ref
 from .curriculum import CombatCurriculum, CurriculumConfig, SnapshotPools
 from .features import Ragged, collate_ragged, deck_view
 from .model import CO_POT_SLOTS, CombatOutcomeHeads, PolicyValueNet, held_potion_ids, load_state, use_tf32
+from .grpo import MODE_COMBAT, BossRolloutGroup
+from .optimization import actor_random_seed
 from .replay import describe
 from .room_log import RoomLog
 from .solver_pool import SolverPool
 from . import winprob_online
 from .value_probe import ActorProbe, reward_event
 
-MODE_COMBAT, MODE_RUN = 0, 1
+MODE_RUN = 1
 
 
 class Trajectory:
@@ -52,10 +54,12 @@ class Trajectory:
                  "elite_fights", "elite_pots", "boss_pots", "ancient", "cards", "req", "cb_log", "forced", "anc", "seg0", "stage2",
                  "wp_last", "wp_shaped", "wp_rows", "wp_deck", "wp_up", "wp_key",
                  "pg_last", "pg_shaped", "bv_last", "bv_shaped", "pq_v", "pq_entry", "tape", "cx_key", "probe", "gid", "sig", "ms_full",
-                 "co_real", "cb_first", "co_pred", "seg_fill")
+                 "co_real", "cb_first", "co_pred", "seg_fill", "grpo_group", "grpo_policy_as_run")
 
     def __init__(self, mode: int, version: int, spec: dict):
         self.mode, self.version, self.spec = mode, version, spec
+        self.grpo_group = None
+        self.grpo_policy_as_run = False
         self.req = None     # 这一局的 reset 请求（卡住时记进 stuck.jsonl，照着重放可复现）
         self.cb_log = None  # 整局：当前战斗抽中要记房间结果时，开打时的那一半记录（room_log.py）
         self.obs, self.actions, self.logp, self.values, self.rewards = [], [], [], [], []
@@ -126,18 +130,18 @@ class Trajectory:
 _STOP = None
 
 
-def run_actor(rank: int, cfg, weights_path: str, out_queue, stop_event) -> None:
+def run_actor(rank: int, cfg, weights_path: str, out_queue, stop_event, resumed_version: int | None = None) -> None:
     global _STOP
     _STOP = stop_event
     # 采集进程（连同之后创建的线程和引擎子进程，nice 按线程继承）让学习进程优先用 CPU：
     # 4090 机上 CPU 被 256 个引擎占满时，学习一次从 3.05 秒降到 2.89 秒，训练吞吐 +6.5%（2026-10-26 实测）
-    if cfg.actor_nice:
+    if cfg.actor_nice and hasattr(os, "nice"):
         try:
             os.nice(cfg.actor_nice)
         except OSError:
             pass
     try:
-        _actor_loop(rank, cfg, weights_path, out_queue, stop_event)
+        _actor_loop(rank, cfg, weights_path, out_queue, stop_event, resumed_version)
     except Exception:
         out_queue.put(("error", rank, traceback.format_exc()))
     finally:
@@ -364,6 +368,11 @@ def is_macro(o) -> bool:
     return not o.in_combat and o.decision not in (DecisionKind.COMBAT, DecisionKind.GAME_OVER, DecisionKind.STUCK)
 
 
+def policy_input_mode(t: Trajectory, o) -> int:
+    """Use full-run policy features for grouped combat when configured."""
+    return MODE_RUN if t.grpo_policy_as_run and o.in_combat else t.mode
+
+
 # 牌组大小分档的上界：≤15、16–20、21–25、26–30、31–35、≥36（Boss 练习胜率、评测的节点分布都按这一档）
 DECK_BINS = (15, 20, 25, 30, 35)
 
@@ -565,7 +574,7 @@ def boss_score(t: "Trajectory", win: bool, dmg_weight: float, first: int = 0) ->
     return dmg_weight * float(np.clip(1 - left / total, 0, 1)) if total > 0 else 0.0
 
 
-def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> None:
+def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event, resumed_version: int | None = None) -> None:
     torch.set_num_threads(cfg.actor_threads); use_tf32()
     parent = os.getppid()
     device = torch.device(cfg.actor_device)
@@ -575,17 +584,20 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
     if cfg.bv_shaping > 0 and cfg.bv_model:
         from .buildvalue_model import Estimator, obs_row as bv_row
         bv_est = Estimator(cfg.bv_model)
-    rng = np.random.default_rng(cfg.seed * 1000 + rank)
+    session_seed = actor_random_seed(cfg.seed, rank, resumed_version)
+    if resumed_version is not None:
+        print(f"Actor {rank}: using a fresh random stream for resumed version {resumed_version} (seed {session_seed})", flush=True)
+    rng = np.random.default_rng(session_seed)
     cat = Catalog()
     vocab = cat.vocab
     free_pots = {i for i, k in enumerate(vocab) if k.startswith("POTION.") and k[len("POTION."):] in set(cfg.potion_free)}
     explore = {k: float(v) for k, v in (cfg.explore_probs or {}).items() if float(v) > 0}
     cexp = {k: dict(v) for k, v in (cfg.combat_explore or {}).items() if any(float(x) > 0 for x in (v or {}).values())}
     if cexp and not cfg.explore_offpolicy:
-        raise ValueError("combat_explore 要求 explore_offpolicy 为开（改选的步要按行为分布 μ 记概率，决策记录 238）")
+        raise ValueError("combat_explore requires explore_offpolicy to record behavior-policy probabilities")
     cgate = dict(cfg.combat_explore_gate or {})
     temper = dict(cfg.explore_temper or {})
-    cur = CombatCurriculum(cat, CurriculumConfig.for_character(cfg.character), seed=cfg.seed * 1000 + rank)
+    cur = CombatCurriculum(cat, CurriculumConfig.for_character(cfg.character), seed=session_seed)
     w = np.asarray(cfg.boss_act_probs, dtype=float); cur.boss_act_probs = tuple(w / w.sum())
     cur.loss_power = cfg.boss_loss_power
     cur.pq_weight, cur.pq_power, cur.pq_drop, cur.pq_mix = cfg.boss_pq_weight, cfg.boss_pq_power, cfg.boss_pq_drop, cfg.boss_pq_mix
@@ -594,14 +606,14 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
     start_p = np.asarray(cfg.run_start_probs, dtype=float); start_p = start_p / start_p.sum()
     solver = SolverPool(cfg, rank)
     # 房间结果记录（room_log.py）：单独的随机数，不改变课程抽样的随机数序列
-    room_log = RoomLog(cfg.run_dir, rank, cfg.room_log, np.random.default_rng(cfg.seed * 1000 + rank + 7777))
-    tape_rng = np.random.default_rng(cfg.seed * 1000 + rank + 9999)     # 整局回放的抽样，同样单独用一份随机数
+    room_log = RoomLog(cfg.run_dir, rank, cfg.room_log, np.random.default_rng(session_seed + 7777))
+    tape_rng = np.random.default_rng(session_seed + 9999)     # 整局回放的抽样，同样单独用一份随机数
     tape_dir = os.path.join(cfg.run_dir, "run_replays")
     value_probe = ActorProbe(cfg, rank) if cfg.value_probe else None
     net = PolicyValueNet(cfg.model).eval()
     # 跳过稳赢战斗（config.skip_easy，reports/跳过稳赢战斗方案.md）：结果头随权重换；判定、抽结果用单独的随机数，不改变课程抽样的随机数序列
     co = {"mod": CombatOutcomeHeads(cfg.model.d).eval(), "ok": False} if cfg.skip_easy else None
-    skip_rng = np.random.default_rng(cfg.seed * 1000 + rank + 5555)
+    skip_rng = np.random.default_rng(session_seed + 5555)
     skip_black = tuple(cfg.skip_blacklist or ())
     skip_off: dict = {}         # （幕, 房间）→ 掉血校准偏差：真打的够条件战斗里，实际战后血量比例减预测期望，按 skip_hp_ema 滚动
     skip_steps: dict = {}       # （幕, 房间）→ 真打这类战斗的平均步数（跳过时给整局分段补步），滚动估计；没数据时用下表（第 24,020 版实测）
@@ -637,14 +649,43 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
         if items:
             w = np.array([float(x.get("w", 1.0)) for x in items])
             chain.update(mtime=mt, items=items, w=w / w.sum())
-            print(f"采集进程 {rank} 读入专项题目 {len(items)} 道", flush=True)
+            print(f"Actor {rank}: loaded {len(items)} saved boss positions", flush=True)
     # 引擎的标准错误（卡住原因、异常堆栈）写到运行目录，便于事后查
     env = VecEnv(n, log=open(os.path.join(cfg.run_dir, "engine.log"), "ab"), engine=cfg.engine)
     trajs: list[Trajectory | None] = [None] * n
     ready_obs: dict[int, object] = {}
+    idle_practice: set[int] = set()
     grp = {"seed": None, "left": 0}     # 同种子成组采集（决策记录 267）：当前在发的种子与还要发几局
+    grpo_group: BossRolloutGroup | None = None
+
+    def refresh_policy() -> None:
+        nonlocal version, progress, shaping
+        v, p, sh = load_weights(net, weights_path, version, wp, co=co)
+        if v != version:
+            version = v; _cur_version[0] = v
+            net.to(device)
+            if co is not None:
+                co["mod"].to(device)
+        if p >= 0:
+            progress, shaping = p, sh
+
+    def saved_boss_spec() -> dict | None:
+        if chain["path"] and (chain_reload() or chain["items"]):
+            spec = cur.chain_problem(chain["items"], chain["w"])
+            spec.pop("_pid", None)
+            return spec
+        if not pools.boss[2]:
+            return None
+        if pools.boss2 and rng.random() < cfg.second_boss_share:
+            return cur._real(pools.boss2, "boss", weight_key=lambda e: ("b2", e["encounter"]))
+        firsts = [entry for entry in pools.boss[2] if entry.get("next")]
+        if firsts and rng.random() < cfg.boss_chain_share:
+            return cur._real(firsts, "boss", weight_key=lambda e: ("chain", e["encounter"], e["next"]), chain=True)
+        return cur._real(pools.boss[2], "boss")
 
     def start(i: int):
+        nonlocal grpo_group
+        idle_practice.discard(i)
         if i < n_run:
             spec = {"character": cfg.character, "ascension": 10, "seed": f"R{rank}_{int(rng.integers(1 << 40))}"}
             if cfg.run_group > 1:       # 同一个种子连续发给 run_group 局（接着空出来的引擎），学习端按种子成组
@@ -675,24 +716,39 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
             if cfg.run_replay_frac > 0 and "start_act" not in spec and tape_rng.random() < cfg.run_replay_frac:
                 trajs[i].tape = []
             env.send(i, req)
-        elif chain["path"] and (chain_reload() or chain["items"]):
-            spec = cur.chain_problem(chain["items"], chain["w"])
-            spec.pop("_pid", None)
-            trajs[i] = Trajectory(MODE_COMBAT, version, spec)
-            trajs[i].label_view = None
-            trajs[i].pq_v = None
-            trajs[i].req = {"op": "reset", "mode": "combat", "spec": spec, "privileged": True, **cfg.cut_flags()}
-            if value_probe:
-                value_probe.begin(trajs[i])
-            env.send(i, trajs[i].req)
         else:
-            spec = cur.sample(progress, cfg.boss_fraction, pools, cfg.boss_real_share, (cfg.act1_fraction, cfg.act2_fraction, cfg.act3_fraction),
-                              cfg.probe_share, (cfg.act1_elite_share, cfg.act2_elite_share, cfg.act3_elite_share),
-                              solver, cfg.solver_share, cfg.mix_fraction, cfg.mix_elite_share,
-                              cfg.second_boss_share, cfg.boss_chain_share)
-            view = spec.pop("_view", None)
-            pv = spec.pop("_pv", None)
+            if grpo_group is not None and grpo_group.pending == 0:
+                idle_practice.add(i)
+                return
+            group = grpo_group if grpo_group is not None and grpo_group.pending else None
+            if (group is None and grpo_group is None and cfg.grpo_group_size > 0
+                    and rng.random() < cfg.grpo_practice_fraction):
+                saved_spec = saved_boss_spec()
+                if saved_spec is not None:
+                    view = saved_spec.pop("_view", None)
+                    pv = saved_spec.pop("_pv", None)
+                    grpo_group = group = BossRolloutGroup(saved_spec, view, pv, cfg.grpo_group_size)
+            if group is not None:
+                spec = group.next_spec(rng, rank)
+                view, pv = group.view, group.value
+            elif cfg.act3_boss_practice and (saved_spec := saved_boss_spec()) is not None:
+                spec = saved_spec
+                view = spec.pop("_view", None)
+                pv = spec.pop("_pv", None)
+            elif chain["path"] and (chain_reload() or chain["items"]):
+                spec = cur.chain_problem(chain["items"], chain["w"])
+                spec.pop("_pid", None)
+                view, pv = None, None
+            else:
+                spec = cur.sample(progress, cfg.boss_fraction, pools, cfg.boss_real_share, (cfg.act1_fraction, cfg.act2_fraction, cfg.act3_fraction),
+                                  cfg.probe_share, (cfg.act1_elite_share, cfg.act2_elite_share, cfg.act3_elite_share),
+                                  solver, cfg.solver_share, cfg.mix_fraction, cfg.mix_elite_share,
+                                  cfg.second_boss_share, cfg.boss_chain_share)
+                view = spec.pop("_view", None)
+                pv = spec.pop("_pv", None)
             trajs[i] = Trajectory(MODE_COMBAT, version, spec)
+            trajs[i].grpo_group = group
+            trajs[i].grpo_policy_as_run = bool(group is not None and cfg.grpo_policy_as_run)
             trajs[i].label_view = view
             trajs[i].pq_v = pv
             trajs[i].req = {"op": "reset", "mode": "combat", "spec": spec, "privileged": True, **cfg.cut_flags()}
@@ -712,10 +768,26 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                                     "recent": [o.decision.name for o in t.obs[-30:]], "req": t.req, "actions": [int(a) for a in t.actions]},
                                    ensure_ascii=False, separators=(",", ":")) + "\n")
         except Exception as e:      # 记不下来不影响采集
-            print(f"采集进程 {rank} 卡住记录写入失败：{e}", flush=True)
+            print(f"Actor {rank}: could not write stuck-game record: {e}", flush=True)
 
     def end(t: Trajectory, final) -> None:
-        win = _finish(cfg, t, final, out_queue, rank)
+        group = t.grpo_group
+        if group is None:
+            win = _finish(cfg, t, final, out_queue, rank)
+        else:
+            def collect(episode):
+                nonlocal grpo_group
+                if not group.finish(episode, bool(final.stuck)):
+                    return
+                if group.failed:
+                    print(f"Actor {rank}: discarded an incomplete GRPO group", flush=True)
+                else:
+                    _put(out_queue, ("traj", rank, {"grpo_episodes": group.episodes,
+                                                    "len": sum(item["len"] for item in group.episodes)}))
+                grpo_group = None
+                refresh_policy()
+
+            win = _finish(cfg, t, final, out_queue, rank, submit=collect)
         if value_probe:
             value_probe.finish(t, final)
         if t.tape and not final.stuck:
@@ -867,12 +939,12 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                 t.deck_phi = phi
         if o.done or o.stuck or o.num_actions == 0:
             if o.stuck:
-                log_stuck(t, "引擎判卡住")
+                log_stuck(t, "engine reported a stuck game")
             end(t, o)
             start(i)
         elif len(t.obs) >= (cfg.max_steps_run if t.mode == MODE_RUN else cfg.max_steps_combat):
             # 来回打转：按卡住结束（记为失败），引擎直接开下一局
-            log_stuck(t, "超过步数上限", f"{len(t.obs)} 步")
+            log_stuck(t, "decision limit exceeded", f"{len(t.obs)} decisions")
             end(t, SimpleNamespace(victory=False, stuck=True, hp=o.hp, floor=o.floor, act=o.act))
             start(i)
         else:
@@ -885,6 +957,9 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
         while not stop_event.is_set():
             for i, o in env.recv_ready(timeout=0.5):
                 receive(i, o)
+            if idle_practice and (grpo_group is None or grpo_group.pending > 0):
+                for i in tuple(idle_practice):
+                    start(i)
             # 凑批：所有在途的引擎都回来，或等满 infer_wait_ms
             if ready_obs and env.pending:
                 deadline = time.time() + cfg.infer_wait_ms / 1000
@@ -894,12 +969,15 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
             if ready_obs:
                 ids = list(ready_obs.keys())
                 obs = [ready_obs[i] for i in ids]
-                modes = np.array([trajs[i].mode for i in ids])
+                modes = np.array([policy_input_mode(trajs[i], o) for i, o in zip(ids, obs)])
                 # 整局里的非战斗决策：局面视图拼在同一批后面，一遍前向同时得到打分；
                 # 同一幕内与上一个非战斗决策相比的变化记为上一个决策的奖励
                 macro = [k for k, i in enumerate(ids) if trajs[i].mode == MODE_RUN and is_macro(obs[k])] if shaping > 0 else []
                 views = [deck_view(obs[k]) for k in macro]
                 batch = collate_ragged(Ragged.from_obs(obs + views, np.concatenate([modes, np.full(len(views), MODE_RUN)]))).to(device)
+                if any(trajs[i].grpo_policy_as_run for i in ids):
+                    batch["value_mode"] = torch.as_tensor([trajs[i].mode for i in ids] + [MODE_RUN] * len(views),
+                                                          dtype=torch.long, device=device)
                 with torch.no_grad():
                     logits, values, z = net.forward_phi(batch)
                     logits, values = logits[:len(ids)], values[:len(ids)]
@@ -932,6 +1010,8 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                 if cexp and (cfg.combat_explore_until is None or version < cfg.combat_explore_until):
                     for k, i in enumerate(ids):
                         tr = trajs[i]
+                        if tr.grpo_group is not None:
+                            continue
                         room = tr.room if tr.mode == MODE_RUN else tr.spec.get("room")
                         if (spec := combat_explore_spec(obs[k], tr, vocab, cexp, room, cgate)) is None:
                             continue
@@ -1122,14 +1202,9 @@ def _actor_loop(rank: int, cfg, weights_path: str, out_queue, stop_event) -> Non
                     solver.refresh()
                 if os.getppid() != parent:       # 学习进程已退出（含被强行终止），不再空转
                     break
-                v, p, sh = load_weights(net, weights_path, version, wp, co=co)
-                if v != version:
-                    version = v; _cur_version[0] = v
-                    net.to(device)
-                    if co is not None:
-                        co["mod"].to(device)
-                if p >= 0:
-                    progress, shaping = p, sh
+                # Every member of a GRPO group must use the same behavior policy.
+                if grpo_group is None:
+                    refresh_policy()
     finally:
         env.close()
         if value_probe:
@@ -1165,7 +1240,7 @@ def save_run_replay(rec_dir: str, keep: int, t: Trajectory, win: bool, final, rn
                 except FileNotFoundError:
                     pass
     except Exception as e:
-        print(f"整局回放保存失败：{e}", flush=True)
+        print(f"Could not save full-run replay: {e}", flush=True)
 
 
 def _put(out_queue, item) -> None:
@@ -1259,7 +1334,8 @@ def _steps(t: Trajectory, boot: float, after=None) -> dict:
         cm, ch, cv, cy = co_labels(t.obs[s:], after)
         co = {"co_m": cm, "co_hp": ch, "co_vid": cv, "co_y": cy}
     return {**co, "aux_m": aux_m, "aux_win": aux_win, "aux_hp": aux_hp, "mode": t.mode, "macro": np.array([t.mode == MODE_RUN and is_macro(o) for o in t.obs[s:]], bool),
-            "phi": np.array(t.phi[s:], np.float32), "ragged": Ragged.from_obs(t.obs[s:], np.full(len(t.obs) - s, t.mode)),
+            "phi": np.array(t.phi[s:], np.float32),
+            "ragged": Ragged.from_obs(t.obs[s:], np.array([policy_input_mode(t, o) for o in t.obs[s:]], np.int64)),
             "actions": np.array(t.actions[s:], np.int64), "logp": np.array(t.logp[s:], np.float32),
             "logp_mu": np.array(t.logp_mu[s:], np.float32), "forced": np.array(t.forced[s:], bool), "anc": np.array(t.anc[s:], bool),
             "values": np.array(t.values[s:], np.float32), "rewards": np.array(t.rewards[s:], np.float32), "vers": np.array(t.vers[s:], np.int32),
@@ -1278,10 +1354,12 @@ def send_segment(t: Trajectory, boot: float, out_queue, rank: int, after=None) -
     t.seg_fill = 0
 
 
-def _finish(cfg, t: Trajectory, final, out_queue, rank: int) -> bool:
+def _finish(cfg, t: Trajectory, final, out_queue, rank: int, submit=None) -> bool:
     """对局结束：补上终局奖励，把轨迹打包送出；返回是否打赢。"""
     win = bool(final.victory) and not final.stuck
     if not t.obs:
+        if submit is not None:
+            submit(None)
         return win
     if t.mode == MODE_RUN and cfg.skip_easy:     # 跳过稳赢战斗：按局的类别（完全真打 / 允许跳过）记局数与通关，看板对照
         kind = "real" if t.co_real else "skip"
@@ -1340,7 +1418,7 @@ def _finish(cfg, t: Trajectory, final, out_queue, rank: int) -> bool:
                            else cfg.phi_dmg_weight * ((t.stage2 is not None)
                                                       + (boss_score(t, False, 1.0, first=t.stage2 or 0) if (t.stage2 or 0) < len(t.obs) else 0.0)) / 2),
                      "probe": bool(t.spec.get("probe"))}
-    _put(out_queue, ("traj", rank, {
+    item = {
         **_steps(t, 0.0, final),
         "shaped": t.shaped, "phi_label": phi_label, "hp_shaped": t.hp_shaped, "choices": dict(t.choices),
         "pot_wasted": t.pot_wasted, "deck_shaped": t.deck_shaped,
@@ -1364,5 +1442,9 @@ def _finish(cfg, t: Trajectory, final, out_queue, rank: int) -> bool:
         # 死因：输掉的局死在哪场战斗（键同评测的 deaths；死在战斗之外记“非战斗”，打赢或卡住为 None）；打过的 Boss 及胜负
         "death": None if win or final.stuck or t.mode != MODE_RUN else (t.cb_key if t.cb_key and t.cb_floor == final.floor else "非战斗"),
         "bosses": t.bosses,
-    }))
+    }
+    if submit is None:
+        _put(out_queue, ("traj", rank, item))
+    else:
+        submit(item)
     return win

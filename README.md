@@ -1,5 +1,7 @@
 # AlphaDefect
 
+For this Windows checkout and its local run commands, see [WINDOWS.md](WINDOWS.md).
+
 Reinforcement-learning agents for **Slay the Spire 2** at Ascension 10. For each of the six characters, one network makes every decision of a run, in combat and outside it. It is trained with PPO against the game's own rules, run headlessly, and can guide a decision-time search in the hardest fights.
 
 This repository holds what the paper *AlphaDefect: Expert-Level AI for Slay the Spire 2* (Chen, Yu, Komiyama and Huang, 2026; [arXiv:2611.31076](https://arxiv.org/abs/2611.31076)) reports on: the code, all trained networks, the seed lists, per-seed results, training logs, and the project's full working record.

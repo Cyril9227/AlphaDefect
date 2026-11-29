@@ -21,6 +21,7 @@ from sts2env.protocol import CAND_FEATS, CAND_INTS, HEADER_INTS, DecisionKind, O
 
 # 汇总槽：0 抽牌堆，1 弃牌堆，2 消耗堆，3 牌组，4 已有遗物，5 能力（不进汇总，加到所属生物上）
 N_POOLS = 5
+ROOM_BOSS = 3  # RoomType.Boss in global observation feature 14.
 POOL_OF_ZONE = {Zone.DRAW: 0, Zone.DISCARD: 1, Zone.EXHAUST: 2, Zone.DECK: 3}
 
 
@@ -152,16 +153,29 @@ class Batch:
     orc_w: np.ndarray = None          # [O]
     attend: bool = False              # 组批时是否按局外帧扩展注意力（决策记录 262），网络前向时与 ModelConfig.macro_attend 核对
 
-    def to(self, device):
+    act3_boss_combat: np.ndarray | None = None
+
+    def to(self, device, *, policy_indices=False):
         import torch
+
+        def move(array):
+            return torch.from_numpy(array).to(device, non_blocking=True)
+
         out = {}
         for k, v in self.__dict__.items():
             if isinstance(v, np.ndarray):
-                out[k] = torch.from_numpy(v).to(device, non_blocking=True)
+                out[k] = move(v)
             elif k == "groups":
-                out[k] = [(torch.from_numpy(i).to(device, non_blocking=True), kg) for i, kg in v]
+                out[k] = [(move(i), kg) for i, kg in v]
             else:
                 out[k] = v
+        if policy_indices:
+            # These masks are known before the transfer. CUDA nonzero would stall each encoder pass.
+            macro = self.macro[self.cand_step]
+            out["candidate_rows"] = (move(np.flatnonzero(~macro)), move(np.flatnonzero(macro)))
+            out["core_positions"] = [
+                move(np.stack(np.nonzero(self.core_mask[rows, :width]))) for rows, width in self.groups
+            ]
         return out
 
 
@@ -222,17 +236,18 @@ class Ragged:
 
     def select(self, idx: np.ndarray) -> "Ragged":
         """取第 idx 步（任意顺序），返回新的拼接形式。"""
-        def take(arr, off):
-            lens = off[idx + 1] - off[idx]
-            starts = np.repeat(off[idx], lens)
-            within = np.arange(lens.sum()) - np.repeat(np.cumsum(lens) - lens, lens)
-            return arr[starts + within], np.concatenate([[0], np.cumsum(lens)])
-        ti, to = take(self.tok_ints, self.tok_off)
-        tf, _ = take(self.tok_feats, self.tok_off)
-        tp, _ = take(self.tok_priv, self.tok_off)
-        ci, co = take(self.cand_ints, self.cand_off)
-        cf, _ = take(self.cand_feats, self.cand_off)
-        return Ragged(self.header[idx], ti, tf, tp, to, ci, cf, co, self.modes()[idx])
+        def positions(offsets):
+            starts = offsets[idx]
+            lengths = offsets[idx + 1] - starts
+            selected = np.concatenate(([0], np.cumsum(lengths)))
+            source = np.arange(selected[-1]) + np.repeat(starts - selected[:-1], lengths)
+            return source, selected
+
+        tokens, tok_off = positions(self.tok_off)
+        candidates, cand_off = positions(self.cand_off)
+        return Ragged(self.header[idx], self.tok_ints[tokens], self.tok_feats[tokens],
+                      self.tok_priv[tokens], tok_off, self.cand_ints[candidates],
+                      self.cand_feats[candidates], cand_off, self.modes()[idx])
 
 
 CORE_BUCKETS = (12, 24, 48)     # 注意力分组的核心数上界；最后一组不设上界
@@ -321,6 +336,10 @@ def collate_ragged(r: Ragged, attend: bool | None = None) -> Batch:
     draw_wsum = np.maximum(np.bincount(step_t[draw], weights=draw_w, minlength=N), 1e-6).astype(np.float32)
     glob_tok = np.flatnonzero(r.tok_ints[:, 0] == TokenKind.GLOBAL)
     glob_of = np.full(N, -1, np.int64); glob_of[step_t[glob_tok]] = glob_tok
+    boss_combat = np.zeros(N, dtype=bool)
+    rows = step_t[glob_tok]
+    boss_combat[rows] = ((r.header[rows, 6] == 2) & (r.header[rows, 11] != 0)
+                         & (r.header[rows, 1] == DecisionKind.COMBAT) & (r.tok_feats[glob_tok, 14] == ROOM_BOSS))
     enc = np.flatnonzero(role == -4); enc_dst = glob_of[step_t[enc]]; enc = enc[enc_dst >= 0]; enc_dst = enc_dst[enc_dst >= 0]
     roll = np.flatnonzero((r.tok_ints[:, 0] == TokenKind.MOVE) & (r.tok_priv[:, 1] > 0) & (r.tok_priv[:, 0] > 0.5))
     fut = np.flatnonzero(role == -5)
@@ -350,7 +369,8 @@ def collate_ragged(r: Ragged, attend: bool | None = None) -> Batch:
                  orc_tok=orc, orc_step=step_t[orc],
                  orc_slot=(np.clip(np.rint(otf[:, 0]), 0, 11) * 4 + np.clip(np.rint(otf[:, 1]), 0, 3)).astype(np.int64),
                  orc_sub=np.clip(np.rint(otf[:, 2]), 0, 31).astype(np.int64),
-                 orc_w=(1.0 / np.maximum(orc_n[step_t[orc]], 1)).astype(np.float32), attend=bool(attend))
+                 orc_w=(1.0 / np.maximum(orc_n[step_t[orc]], 1)).astype(np.float32), attend=bool(attend),
+                 act3_boss_combat=boss_combat)
 
 
 def _draw_feats(r: Ragged, step_t: np.ndarray, glob_tok: np.ndarray) -> np.ndarray:

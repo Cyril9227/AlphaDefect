@@ -34,7 +34,7 @@ gate `--tau 0.9`, value-head leaves with privileged tokens zeroed (`strip_priv=T
 7. `run_search.py`: every line of `runs_s<k>.jsonl` gets `dll_sha256`, the SHA-256 of the DLL used.
 8. Shell wrappers (`run_eval.sh`, `tree_eval.sh`) are replaced by `tools/search/launch.py`, which sets
    `STS2_GAME_DIR` (from the plan file), `STS2_USER_DIR`, `STS2_DOTNET`, `STS2_DLL` (default: `engine/Sts2Headless/bin/Release/net9.0/Sts2Headless.dll`,
-   a copy of the port's build output) and starts N shard processes, writing their PIDs to `<out>/pids.json`.
+   built by build.sh) and starts N shard processes, writing their PIDs to `<out>/pids.json`.
 
 Run-time arguments used for the Ironclad network (not code changes): `--character IRONCLAD --req-extra '{"obs_format": 28}'`.
 `--req-extra` is an upstream option; it is added to the real and the simulation resets.

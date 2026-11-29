@@ -153,6 +153,9 @@ def pull_recent(ssh: str, addr: str, rdir: str, n: int = PULL_N) -> subprocess.C
 
 
 def pull() -> None:
+    if not (REPO / "tools/remote/hosts.json").exists():
+        print("Replay download skipped: no remote hosts are configured (use --no-pull for local replays)")
+        return
     LOCAL.mkdir(parents=True, exist_ok=True)
     try:
         ssh, addr, run = main_remote()

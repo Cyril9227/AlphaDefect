@@ -66,7 +66,7 @@ def packed(path, obj=None):
 class Names:
     def __init__(self, game):
         self.vocab = (
-            (ROOT / "game-v0.111.0/engine/catalog/vocab.txt").read_text(encoding="utf-8").splitlines()
+            (ROOT / "engine/catalog/vocab.txt").read_text(encoding="utf-8").splitlines()
         )
         self.tables = {}
         for kind, file in dict(
